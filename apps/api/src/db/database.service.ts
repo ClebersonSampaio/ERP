@@ -1,0 +1,51 @@
+import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+
+export interface TenantContext {
+  tenantId: string;
+  branchId?: string | null;
+  userId?: string | null;
+}
+
+@Injectable()
+export class DatabaseService implements OnModuleDestroy {
+  readonly pool: Pool;
+
+  constructor() {
+    if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
+    this.pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    // Cliente ocioso derrubado pelo banco nao pode derrubar o processo.
+    this.pool.on('error', (error) => console.error('pg pool error', error));
+  }
+
+  async query<T extends QueryResultRow>(sql: string, params: unknown[] = []): Promise<T[]> {
+    const result = await this.pool.query<T>(sql, params as never[]);
+    return result.rows;
+  }
+
+  /** Roda fn numa transacao com app.tenant_id/branch_id/user_id locais (base do RLS). */
+  async withTenant<T>(ctx: TenantContext, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query(
+        `select set_config('app.tenant_id', $1, true),
+                set_config('app.branch_id', $2, true),
+                set_config('app.user_id', $3, true)`,
+        [ctx.tenantId, ctx.branchId ?? '', ctx.userId ?? ''],
+      );
+      const result = await fn(client);
+      await client.query('commit');
+      return result;
+    } catch (error) {
+      await client.query('rollback').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.pool.end();
+  }
+}

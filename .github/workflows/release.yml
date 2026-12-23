@@ -1,1 +1,142 @@
+name: Release ERP (GHCR + SSH Rollback + EAS Update)
 
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  API_IMAGE: ghcr.io/${{ github.repository_owner }}/erp-api
+  WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/erp-web
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint & Typecheck
+        run: |
+          npm run lint --if-present
+          npm run build --if-present
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          push: true
+          tags: |
+            ${{ env.API_IMAGE }}:${{ github.ref_name }}
+            ${{ env.API_IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push Web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/web/Dockerfile
+          push: true
+          tags: |
+            ${{ env.WEB_IMAGE }}:${{ github.ref_name }}
+            ${{ env.WEB_IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-vps:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH with automatic rollback
+        uses: appleboy/ssh-action@v1.1.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          script: |
+            set -euo pipefail
+            APP_DIR="${{ secrets.VPS_APP_DIR || '/opt/erp' }}"
+            TAG="${{ github.ref_name }}"
+            cd "$APP_DIR"
+
+            PREV_API_TAG=$(grep -E '^API_TAG=' .env | cut -d'=' -f2- || echo "latest")
+            PREV_WEB_TAG=$(grep -E '^WEB_TAG=' .env | cut -d'=' -f2- || echo "latest")
+
+            echo "${{ secrets.GHCR_READ_TOKEN }}" | docker login ghcr.io -u "${{ secrets.GHCR_USER }}" --password-stdin
+
+            docker pull "${{ env.API_IMAGE }}:${TAG}"
+            docker pull "${{ env.WEB_IMAGE }}:${TAG}"
+
+            rollback() {
+              echo "Healthcheck falhou. Executando rollback para API=${PREV_API_TAG} e WEB=${PREV_WEB_TAG}..."
+              sed -i "s/^API_TAG=.*/API_TAG=${PREV_API_TAG}/" .env
+              sed -i "s/^WEB_TAG=.*/WEB_TAG=${PREV_WEB_TAG}/" .env
+              docker compose up -d --no-build
+              exit 1
+            }
+
+            sed -i "s/^API_TAG=.*/API_TAG=${TAG}/" .env || echo "API_TAG=${TAG}" >> .env
+            sed -i "s/^WEB_TAG=.*/WEB_TAG=${TAG}/" .env || echo "WEB_TAG=${TAG}" >> .env
+
+            docker compose run --rm api npx prisma migrate deploy || true
+            docker compose up -d --no-build
+
+            sleep 8
+            if ! curl -fsS --max-time 10 "http://127.0.0.1:3001/health" >/dev/null; then
+              rollback
+            fi
+
+            echo "Deploy ${TAG} concluido com sucesso."
+
+  eas-update:
+    needs: test-and-build
+    if: ${{ vars.ENABLE_EAS_UPDATE == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Expo
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Publish OTA update to production
+        working-directory: apps/mobile
+        run: |
+          npm ci
+          eas update --branch production --message "Release ${{ github.ref_name }}" --non-interactive

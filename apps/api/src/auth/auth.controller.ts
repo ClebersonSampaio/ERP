@@ -1,7 +1,7 @@
-import { Body, Controller, HttpCode, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
 import { AuthService } from './auth.service';
-import type { TokenPair } from './auth.types';
-import { Public } from './decorators';
+import type { AuthUser, TokenPair } from './auth.types';
+import { CurrentUser, Public } from './decorators';
 
 @Controller('auth')
 export class AuthController {
@@ -21,6 +21,12 @@ export class AuthController {
   @HttpCode(200)
   refresh(@Body() body: { refreshToken: string }): Promise<TokenPair> {
     return this.auth.refresh(body.refreshToken);
+  }
+
+  /** Autenticado (qualquer papel): usuario + papel + permissoes. */
+  @Get('me')
+  me(@CurrentUser() user: AuthUser): Promise<Record<string, unknown>> {
+    return this.auth.me(user);
   }
 
   @Public()

@@ -446,3 +446,23 @@ export interface PublicApproveResponse {
   approval_channel: ApprovalChannel;
   total_cents: number;
 }
+
+/** F9: usuario do tenant (GET /users, sem password_hash). */
+export interface User {
+  id: string;
+  tenant_id: string;
+  email: string;
+  name: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+  roles: Role[];
+  role_assignments: Array<{ role: Role; branch_id: string | null }>;
+}
+
+/** F9: GET /auth/me (usuario + papel + permissoes). */
+export interface Me extends User {
+  branch_id: string | null;
+  tenant: { id: string; slug: string; name: string };
+  permissions: string[];
+}

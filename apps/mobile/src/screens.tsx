@@ -1,7 +1,7 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Image, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { API_URL, errorMessage, getClaims, login, logout } from './api';
+import { Alert, Image, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ApiError, API_URL, errorMessage, getClaims, getRoles, login, logout } from './api';
 import {
   Badge,
   Btn,
@@ -56,6 +56,11 @@ export function LoginScreen({ nav, onLoggedIn }: { nav: Nav; onLoggedIn: () => v
     setError(null);
     try {
       await login({ tenantSlug: tenantSlug.trim(), email: email.trim(), password });
+      if (!getRoles().some((role) => role !== 'customer')) {
+        await logout();
+        setError('Este usuário é cliente e não tem acesso ao app do técnico. Use o link/QR do equipamento.');
+        return;
+      }
       onLoggedIn();
       nav.go({ name: '/' });
       void syncOutbox({ force: true })
@@ -63,7 +68,11 @@ export function LoginScreen({ nav, onLoggedIn }: { nav: Nav; onLoggedIn: () => v
         .catch(() => undefined)
         .finally(() => nav.refreshBadges());
     } catch (err) {
-      setError(errorMessage(err));
+      setError(
+        err instanceof ApiError && err.status === 401
+          ? 'Empresa, e-mail ou senha inválidos (ou usuário inativo). Confira e tente de novo.'
+          : errorMessage(err),
+      );
     } finally {
       setBusy(false);
     }
@@ -145,12 +154,28 @@ export function HomeScreen({ nav, session }: { nav: Nav; session: boolean }) {
           <Btn
             label="Sair"
             kind="secondary"
-            onPress={() =>
-              void logout().then(() => {
-                nav.refreshBadges();
-                nav.go({ name: '/login' });
-              })
-            }
+            onPress={() => {
+              const doLogout = () =>
+                void logout().then(() => {
+                  nav.refreshBadges();
+                  nav.go({ name: '/login' });
+                });
+              const queued = nav.pendingCount + nav.conflictCount;
+              if (queued > 0) {
+                // Logout limpa so os tokens (SecureStore); cache/outbox ficam
+                // no aparelho e sincronizam no proximo login.
+                Alert.alert(
+                  'Sair com fila pendente?',
+                  `Há ${queued} item(ns) aguardando sincronização. Eles ficam salvos neste aparelho e serão enviados após o próximo login.`,
+                  [
+                    { text: 'Cancelar', style: 'cancel' },
+                    { text: 'Sair mesmo assim', onPress: doLogout },
+                  ],
+                );
+              } else {
+                doLogout();
+              }
+            }}
           />
         ) : (
           <Btn label="Fazer login" kind="secondary" onPress={() => nav.go({ name: '/login' })} />

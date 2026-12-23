@@ -44,7 +44,7 @@ const PRIORITY_CLS: Record<ServiceOrder['priority'], string> = {
 };
 
 export default function KanbanPage() {
-  const ready = useRequireAuth();
+  const ready = useRequireAuth(['admin', 'manager', 'attendant', 'technician']);
   const router = useRouter();
   const [columns, setColumns] = useState<Column[]>([]);
   const [loading, setLoading] = useState(true);

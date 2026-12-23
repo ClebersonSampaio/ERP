@@ -19,6 +19,7 @@ export class BranchesController {
   constructor(private readonly db: DatabaseService) {}
 
   @Get()
+  @Roles('admin', 'manager', 'attendant', 'technician')
   list(@CurrentUser() user: AuthUser): Promise<BranchRow[]> {
     return this.db.withTenant({ tenantId: user.tenantId, branchId: user.branchId, userId: user.userId }, async (client) => {
       const { rows } = await client.query<BranchRow>('select * from branches order by name');

@@ -14,6 +14,7 @@ import { HealthController } from './health/health.controller';
 import { CashRegistersController, SalesController } from './pos/pos.controller';
 import { PublicAssetsController } from './public-portal/public-portal.controller';
 import { ServiceOrdersController } from './service-orders/service-orders.controller';
+import { UsersController } from './users/users.controller';
 
 @Module({
   controllers: [
@@ -29,6 +30,7 @@ import { ServiceOrdersController } from './service-orders/service-orders.control
     CashRegistersController,
     SalesController,
     FinancialEntriesController,
+    UsersController,
   ],
   providers: [
     DatabaseService,

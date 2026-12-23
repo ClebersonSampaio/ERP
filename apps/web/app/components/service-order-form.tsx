@@ -114,7 +114,7 @@ const linePreview = (item: DraftItem): number =>
   Math.max(0, Math.round(item.quantity * item.unitPriceCents) - item.discountCents);
 
 export default function ServiceOrderForm({ orderId }: { orderId?: string }) {
-  const ready = useRequireAuth();
+  const ready = useRequireAuth(['admin', 'manager', 'attendant', 'technician']);
   const router = useRouter();
   const manager = isManagerOrAdmin();
   const claims = getClaims();

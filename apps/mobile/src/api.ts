@@ -115,6 +115,10 @@ export function getClaims(): JwtClaims | null {
   }
 }
 
+export function getRoles(): string[] {
+  return getClaims()?.roles ?? [];
+}
+
 let refreshPromise: Promise<boolean> | null = null;
 
 async function tryRefresh(): Promise<boolean> {

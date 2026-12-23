@@ -8,7 +8,8 @@
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
     "db:migrate": "node dist/db/migrate.js",
-    "test:integration": "npm run build && node --test \"test/*.test.mjs\""
+    "test:integration": "npm run build && node --test \"test/*.test.mjs\"",
+    "db:seed-admin": "node dist/db/seed-admin.js"
   },
   "dependencies": {
     "@erp/shared": "*",

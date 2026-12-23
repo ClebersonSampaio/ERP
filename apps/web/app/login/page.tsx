@@ -2,7 +2,7 @@
 
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type FormEvent } from 'react';
-import { errorMessage, getAccessToken, login } from '../lib/api';
+import { ApiError, clearTokens, errorMessage, fetchMe, getAccessToken, getRoles, homeForRoles, login } from '../lib/api';
 import { btnCls, ErrorBox, Field, inputCls } from '../lib/ui';
 
 export default function LoginPage() {
@@ -14,8 +14,18 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const nextPath = (): string => {
+    const next = new URLSearchParams(window.location.search).get('next');
+    // So caminho interno (sem //host) para nao virar open redirect.
+    return next && next.startsWith('/') && !next.startsWith('//') && next !== '/login'
+      ? next
+      : homeForRoles(getRoles());
+  };
+
   useEffect(() => {
-    if (getAccessToken()) router.replace('/kanban');
+    if (getAccessToken() && getRoles().some((role) => role !== 'customer')) {
+      router.replace(nextPath());
+    }
   }, [router]);
 
   async function handleSubmit(event: FormEvent) {
@@ -29,9 +39,19 @@ export default function LoginPage() {
         password,
         ...(branchId.trim() ? { branchId: branchId.trim() } : {}),
       });
-      router.replace('/kanban');
+      const me = await fetchMe();
+      if (!me.roles.some((role) => role !== 'customer')) {
+        clearTokens();
+        setError('Este usuário é cliente e não tem acesso à área interna. Use o link/QR do equipamento.');
+        return;
+      }
+      router.replace(nextPath());
     } catch (err) {
-      setError(errorMessage(err));
+      setError(
+        err instanceof ApiError && err.status === 401
+          ? 'Tenant, e-mail ou senha inválidos (ou usuário inativo). Confira e tente de novo.'
+          : errorMessage(err),
+      );
     } finally {
       setSubmitting(false);
     }

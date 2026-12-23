@@ -5,6 +5,7 @@ import { DatabaseService } from '../db/database.service';
 import type { AuthUser, Role, TokenPair } from './auth.types';
 import { ACCESS_TOKEN_TTL_SECONDS, signAccessToken } from './jwt';
 import { verifyPassword } from './password';
+import { permissionsForRoles } from './permissions';
 
 const REFRESH_TTL_DAYS = 30;
 const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -102,12 +103,57 @@ export class AuthService {
     });
   }
 
+  /** Usuario autenticado + papeis + permissoes (matriz em permissions.ts). */
+  async me(user: AuthUser): Promise<Record<string, unknown>> {
+    return this.db.withTenant(
+      { tenantId: user.tenantId, branchId: user.branchId, userId: user.userId },
+      async (client) => {
+        const { rows } = await client.query<Record<string, unknown>>(
+          `select u.id, u.tenant_id, u.email, u.name, u.is_active,
+                  u.created_at, u.updated_at,
+                  json_build_object('id', t.id, 'slug', t.slug, 'name', t.name) as tenant,
+                  coalesce(
+                    (select json_agg(json_build_object('role', ur.role, 'branch_id', ur.branch_id)
+                                     order by ur.created_at)
+                       from user_roles ur where ur.user_id = u.id),
+                    '[]'::json) as role_assignments
+             from users u join tenants t on t.id = u.tenant_id
+            where u.id = $1`,
+          [user.userId],
+        );
+        const row = rows[0];
+        if (!row?.is_active) throw new UnauthorizedException('user is inactive');
+        const assignments = row.role_assignments as Array<{ role: Role; branch_id: string | null }>;
+        // Papeis frescos do banco (o token pode ter ate 15m de idade),
+        // restritos a filial ativa como no login/refresh.
+        const roles = [
+          ...new Set(
+            assignments
+              .filter((a) => a.branch_id === null || user.branchId === null || a.branch_id === user.branchId)
+              .map((a) => a.role),
+          ),
+        ];
+        return {
+          ...row,
+          branch_id: user.branchId,
+          roles,
+          permissions: permissionsForRoles(roles),
+        };
+      },
+    );
+  }
+
   private async resolveUser(
     client: PoolClient,
     tenantId: string,
     userId: string,
     requestedBranchId?: string | null,
   ): Promise<AuthUser> {
+    const { rows: active } = await client.query<{ is_active: boolean }>(
+      'select is_active from users where id = $1',
+      [userId],
+    );
+    if (!active[0]?.is_active) throw new UnauthorizedException('user is inactive');
     const { rows } = await client.query<RoleRow>(
       'select role, branch_id from user_roles where user_id = $1',
       [userId],

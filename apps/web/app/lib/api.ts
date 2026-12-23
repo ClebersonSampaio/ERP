@@ -1,4 +1,4 @@
-import type { JwtClaims, Role, TokenPair } from './types';
+import type { JwtClaims, Me, Role, TokenPair } from './types';
 
 /**
  * Client da API via proxy /api (rewrite no next.config.mjs -> API_URL).
@@ -8,6 +8,19 @@ import type { JwtClaims, Role, TokenPair } from './types';
 
 const ACCESS_KEY = 'erp.accessToken';
 const REFRESH_KEY = 'erp.refreshToken';
+/**
+ * Cookie-espelho (so papeis, sem token) p/ o middleware/guard de rota do
+ * Next decidir redirect sem acesso ao localStorage. E apenas UI: quem
+ * autoriza de verdade e a API (RBAC). 30d = TTL do refresh token.
+ */
+const ROLES_COOKIE = 'erp.roles';
+
+function syncRolesCookie(roles: Role[] | null): void {
+  if (typeof document === 'undefined') return;
+  document.cookie = roles?.length
+    ? `${ROLES_COOKIE}=${roles.join(',')}; path=/; max-age=${30 * 24 * 3600}; samesite=lax`
+    : `${ROLES_COOKIE}=; path=/; max-age=0; samesite=lax`;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -48,11 +61,20 @@ function getRefreshToken(): string | null {
 export function saveTokens(tokens: TokenPair): void {
   window.localStorage.setItem(ACCESS_KEY, tokens.accessToken);
   window.localStorage.setItem(REFRESH_KEY, tokens.refreshToken);
+  syncRolesCookie(getRoles());
 }
 
 export function clearTokens(): void {
   window.localStorage.removeItem(ACCESS_KEY);
   window.localStorage.removeItem(REFRESH_KEY);
+  syncRolesCookie(null);
+}
+
+/** Sessoes anteriores a F9 nao tem o cookie: recria a partir do token. */
+export function ensureRolesCookie(): void {
+  if (getAccessToken() && !document.cookie.includes(`${ROLES_COOKIE}=`)) {
+    syncRolesCookie(getRoles());
+  }
 }
 
 /** Claims do JWT só para UI (roles/filial); a API continua sendo a autoridade. */
@@ -74,6 +96,15 @@ export function getRoles(): Role[] {
 
 export function isManagerOrAdmin(): boolean {
   return getRoles().some((role) => role === 'admin' || role === 'manager');
+}
+
+export function hasRole(...roles: Role[]): boolean {
+  return getRoles().some((role) => roles.includes(role));
+}
+
+/** Rota inicial conforme o papel (customer nao tem area interna). */
+export function homeForRoles(roles: Role[]): string {
+  return roles.some((role) => role !== 'customer') ? '/kanban' : '/login';
 }
 
 let refreshPromise: Promise<boolean> | null = null;
@@ -195,4 +226,9 @@ export async function logout(): Promise<void> {
   } finally {
     clearTokens();
   }
+}
+
+/** GET /auth/me: usuario + papel + permissoes (refresh automatico em 401). */
+export function fetchMe(): Promise<Me> {
+  return apiFetch<Me>('/auth/me');
 }

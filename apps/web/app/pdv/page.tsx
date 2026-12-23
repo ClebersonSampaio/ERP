@@ -64,7 +64,7 @@ const lineTotal = (item: CartItem): number =>
   Math.max(0, Math.round(item.quantity * item.unitPriceCents) - item.discountCents);
 
 export default function PdvPage() {
-  const ready = useRequireAuth();
+  const ready = useRequireAuth(['admin', 'manager', 'attendant']);
   const manager = isManagerOrAdmin();
   const claims = getClaims();
 

@@ -2,7 +2,8 @@
 
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
-import { getAccessToken } from './api';
+import { ensureRolesCookie, getAccessToken, getRoles, homeForRoles } from './api';
+import type { Role } from './types';
 import { centsToInput, parseMoneyToCents } from './format';
 
 export const inputCls =
@@ -15,14 +16,29 @@ export const btnSecondaryCls =
 export const btnDangerCls =
   'rounded-md border border-red-300 bg-white px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50';
 
-/** Redireciona p/ /login sem token; retorna true quando pode renderizar. */
-export function useRequireAuth(): boolean {
+/**
+ * Guard client (complementa o middleware): sem token -> /login; com
+ * papel fora de `roles` -> rota inicial do papel. Retorna true quando
+ * pode renderizar. A API continua sendo a autoridade (RBAC).
+ */
+export function useRequireAuth(roles?: Role[]): boolean {
   const router = useRouter();
   const [ready, setReady] = useState(false);
+  const rolesKey = roles?.join(',') ?? '';
   useEffect(() => {
-    if (!getAccessToken()) router.replace('/login');
-    else setReady(true);
-  }, [router]);
+    if (!getAccessToken()) {
+      router.replace('/login');
+      return;
+    }
+    ensureRolesCookie();
+    const mine = getRoles();
+    const allowed = rolesKey ? rolesKey.split(',') : null;
+    if (allowed && !mine.some((role) => allowed.includes(role))) {
+      router.replace(homeForRoles(mine));
+      return;
+    }
+    setReady(true);
+  }, [router, rolesKey]);
   return ready;
 }
 

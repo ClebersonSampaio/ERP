@@ -3,13 +3,15 @@
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
-import { getAccessToken, getRoles, logout } from '../lib/api';
+import { ensureRolesCookie, fetchMe, getAccessToken, getRoles, logout } from '../lib/api';
 import type { Role } from '../lib/types';
 
-const LINKS = [
-  { href: '/kanban', label: 'Kanban' },
-  { href: '/service-orders/new', label: 'Nova OS' },
-  { href: '/pdv', label: 'PDV' },
+/** Menu filtrado por RBAC (mesma matriz da API): PDV sem technician, /users so admin. */
+const LINKS: Array<{ href: string; label: string; roles: Role[] }> = [
+  { href: '/kanban', label: 'Kanban', roles: ['admin', 'manager', 'attendant', 'technician'] },
+  { href: '/service-orders/new', label: 'Nova OS', roles: ['admin', 'manager', 'attendant', 'technician'] },
+  { href: '/pdv', label: 'PDV', roles: ['admin', 'manager', 'attendant'] },
+  { href: '/users', label: 'Usuários', roles: ['admin'] },
 ];
 
 export default function Nav({ children }: { children: ReactNode }) {
@@ -17,10 +19,24 @@ export default function Nav({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [roles, setRoles] = useState<Role[]>([]);
   const [loggedIn, setLoggedIn] = useState(false);
+  const [userLabel, setUserLabel] = useState<string | null>(null);
 
   useEffect(() => {
-    setLoggedIn(Boolean(getAccessToken()));
+    const hasToken = Boolean(getAccessToken());
+    setLoggedIn(hasToken);
     setRoles(getRoles());
+    if (hasToken) {
+      ensureRolesCookie();
+      // Nome/papeis frescos do /auth/me (refresh automatico se expirado).
+      fetchMe()
+        .then((me) => {
+          setRoles(me.roles);
+          setUserLabel(`${me.name} (${me.roles.join(', ')})`);
+        })
+        .catch(() => undefined);
+    } else {
+      setUserLabel(null);
+    }
   }, [pathname]);
 
   if (pathname === '/login' || pathname.startsWith('/portal/')) return <>{children}</>;
@@ -38,7 +54,7 @@ export default function Nav({ children }: { children: ReactNode }) {
             ERP OS + PDV
           </Link>
           <nav className="flex gap-1">
-            {LINKS.map((link) => (
+            {LINKS.filter((link) => link.roles.some((role) => roles.includes(role))).map((link) => (
               <Link
                 key={link.href}
                 href={link.href}
@@ -53,8 +69,8 @@ export default function Nav({ children }: { children: ReactNode }) {
             ))}
           </nav>
           <div className="ml-auto flex items-center gap-3">
-            {roles.length > 0 && (
-              <span className="text-xs text-zinc-500">{roles.join(', ')}</span>
+            {(userLabel || roles.length > 0) && (
+              <span className="text-xs text-zinc-500">{userLabel ?? roles.join(', ')}</span>
             )}
             {loggedIn && (
               <button

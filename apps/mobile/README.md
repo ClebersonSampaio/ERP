@@ -15,6 +15,9 @@ EXPO_PUBLIC_API_URL=http://<IP-da-maquina>:3001 npm run dev:mobile
 - Login: `tenantSlug` + e-mail + senha (`POST /auth/login`); tokens no
   SecureStore (fallback SQLite onde ele não existe, ex. web), refresh
   rotativo em 401. Com sessão/cache, o app abre e trabalha offline.
+  Papel `customer` não entra no app. Logout revoga o refresh no servidor
+  e limpa só os tokens do SecureStore — cache e outbox pendente são
+  preservados (com aviso se houver fila) e sincronizam no próximo login.
 
 ## Offline-first
 

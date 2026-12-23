@@ -40,6 +40,11 @@ import { DatabaseService } from '../db/database.service';
  * (branchId null = todas as filiais). Reset de senha, troca de papel e
  * inativacao revogam os refresh tokens do usuario (access token vigente
  * expira em ate 15m; /auth/me ja rejeita usuario inativo).
+ *
+ * F10: `customerId` vincula o usuario (papel customer) a um customers do
+ * tenant -- e esse vinculo que libera /portal/me/*. So papel customer pode
+ * ter customerId; trocar p/ papel interno limpa o vinculo. Mudar o vinculo
+ * revoga refresh tokens.
  */
 
 type Row = Record<string, unknown>;
@@ -51,13 +56,15 @@ const ctx = (user: AuthUser) => ({
 });
 
 const USER_SELECT = `
-  select u.id, u.tenant_id, u.email, u.name, u.is_active, u.created_at, u.updated_at,
+  select u.id, u.tenant_id, u.email, u.name, u.is_active, u.customer_id,
+         c.name as customer_name, u.created_at, u.updated_at,
          coalesce(
            (select json_agg(json_build_object('role', ur.role, 'branch_id', ur.branch_id)
                             order by ur.created_at)
               from user_roles ur where ur.user_id = u.id),
            '[]'::json) as role_assignments
-    from users u`;
+    from users u
+    left join customers c on c.tenant_id = u.tenant_id and c.id = u.customer_id`;
 
 function mapUser(row: Row): Row {
   const assignments = (row.role_assignments ?? []) as Array<{ role: Role; branch_id: string | null }>;
@@ -88,6 +95,25 @@ async function assertBranchExists(client: PoolClient, branchId: string | null): 
   if (!branchId) return;
   const { rows } = await client.query('select 1 from branches where id = $1', [branchId]);
   if (!rows.length) throw new BadRequestException('branchId not found in this tenant');
+}
+
+function parseCustomerId(body: JsonBody): string | null | undefined {
+  const customerId = optString(body, 'customerId');
+  if (customerId) assertUuid(customerId, 'customerId');
+  return customerId;
+}
+
+async function assertCustomerLinkable(
+  client: PoolClient,
+  role: Role,
+  customerId: string | null | undefined,
+): Promise<void> {
+  if (!customerId) return;
+  if (role !== 'customer') {
+    throw new BadRequestException('customerId is only allowed for role customer');
+  }
+  const { rows } = await client.query('select 1 from customers where id = $1', [customerId]);
+  if (!rows.length) throw new BadRequestException('customerId not found in this tenant');
 }
 
 async function revokeRefreshTokens(client: PoolClient, userId: string): Promise<void> {
@@ -192,15 +218,17 @@ export class UsersController {
     if (!email) throw new BadRequestException('email is required');
     const password = parsePassword(body);
     const { role, branchId } = parseRoleAssignment(body);
+    const customerId = parseCustomerId(body) ?? null;
     const isActive = optBool(body, 'isActive') ?? true;
     return this.db.withTenant(ctx(user), async (client) => {
       await assertBranchExists(client, branchId);
+      await assertCustomerLinkable(client, role, customerId);
       let created: Row;
       try {
         const { rows } = await client.query<Row>(
-          `insert into users (tenant_id, email, password_hash, name, is_active)
-           values ($1, $2, $3, $4, $5) returning id`,
-          [user.tenantId, email.toLowerCase(), hashPassword(password), name, isActive],
+          `insert into users (tenant_id, email, password_hash, name, is_active, customer_id)
+           values ($1, $2, $3, $4, $5, $6) returning id`,
+          [user.tenantId, email.toLowerCase(), hashPassword(password), name, isActive, customerId],
         );
         created = rows[0];
       } catch (error) {
@@ -229,7 +257,11 @@ export class UsersController {
     if ('email' in body && !email) throw new BadRequestException('email is required');
     const isActive = optBool(body, 'isActive');
     const assignment = 'role' in body ? parseRoleAssignment(body) : undefined;
-    if (name === undefined && email === undefined && isActive === undefined && !assignment) {
+    const customerId = parseCustomerId(body);
+    if (
+      name === undefined && email === undefined && isActive === undefined
+      && !assignment && customerId === undefined
+    ) {
       throw new BadRequestException('no fields to update');
     }
     return this.db.withTenant(ctx(user), async (client) => {
@@ -238,15 +270,27 @@ export class UsersController {
         isActive === false || (assignment !== undefined && assignment.role !== 'admin');
       await assertNotLastActiveAdmin(client, target, losingAdmin);
       if (assignment) await assertBranchExists(client, assignment.branchId);
+      // Papel efetivo apos a edicao decide se o vinculo pode existir:
+      // papel interno limpa customer_id; customer mantem/define o vinculo.
+      const effectiveRole = assignment?.role ?? (target.roles as Role[])[0];
+      const effectiveCustomerId =
+        effectiveRole !== 'customer'
+          ? null
+          : customerId !== undefined
+            ? customerId
+            : ((target.customer_id as string | null) ?? null);
+      await assertCustomerLinkable(client, effectiveRole, effectiveCustomerId);
+      const linkChanged = effectiveCustomerId !== (target.customer_id ?? null);
       try {
         await client.query(
           `update users
               set name = coalesce($2, name),
                   email = coalesce($3, email),
                   is_active = coalesce($4, is_active),
+                  customer_id = $5,
                   updated_at = now()
             where id = $1`,
-          [id, name ?? null, email?.toLowerCase() ?? null, isActive ?? null],
+          [id, name ?? null, email?.toLowerCase() ?? null, isActive ?? null, effectiveCustomerId],
         );
       } catch (error) {
         emailConflict(error);
@@ -258,7 +302,7 @@ export class UsersController {
           [user.tenantId, id, assignment.branchId, assignment.role],
         );
       }
-      if (isActive === false || assignment) await revokeRefreshTokens(client, id);
+      if (isActive === false || assignment || linkChanged) await revokeRefreshTokens(client, id);
       return getUserOr404(client, id);
     });
   }

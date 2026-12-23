@@ -11,10 +11,8 @@ import { use, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiFetch } from '../../../lib/api';
 import { formatBRL, formatDate, formatDateTime, STATUS_LABELS } from '../../../lib/format';
 import type { PublicApproveResponse, PublicPortal } from '../../../lib/types';
-import { btnCls, btnSecondaryCls, ErrorBox, Field, inputCls, labelCls, Loading, NoticeBox, Section } from '../../../lib/ui';
-
-const SIGNATURE_WIDTH = 600;
-const SIGNATURE_HEIGHT = 220;
+import { SignaturePad, SIGNATURE_HEIGHT, SIGNATURE_WIDTH } from '../../../components/signature-pad';
+import { btnCls, ErrorBox, Field, inputCls, labelCls, Loading, NoticeBox, Section } from '../../../lib/ui';
 
 type LoadState =
   | { kind: 'loading' }
@@ -22,92 +20,6 @@ type LoadState =
   | { kind: 'rate_limited'; retryAfterSeconds: number | null }
   | { kind: 'error'; message: string }
   | { kind: 'ready'; data: PublicPortal };
-
-function SignaturePad({ strokesRef, onChange }: {
-  strokesRef: { current: number[][][] };
-  onChange: (hasSignature: boolean) => void;
-}) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const drawingRef = useRef(false);
-
-  const redraw = useCallback(() => {
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
-    ctx.clearRect(0, 0, SIGNATURE_WIDTH, SIGNATURE_HEIGHT);
-    ctx.strokeStyle = '#18181b';
-    ctx.lineWidth = 2.5;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (const stroke of strokesRef.current) {
-      ctx.beginPath();
-      stroke.forEach(([x, y], index) => {
-        if (index === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-    }
-  }, [strokesRef]);
-
-  useEffect(() => {
-    redraw();
-  }, [redraw]);
-
-  function pointFromEvent(event: React.PointerEvent<HTMLCanvasElement>): number[] {
-    const rect = event.currentTarget.getBoundingClientRect();
-    return [
-      Math.round(((event.clientX - rect.left) / rect.width) * SIGNATURE_WIDTH * 10) / 10,
-      Math.round(((event.clientY - rect.top) / rect.height) * SIGNATURE_HEIGHT * 10) / 10,
-    ];
-  }
-
-  return (
-    <div>
-      <canvas
-        ref={canvasRef}
-        width={SIGNATURE_WIDTH}
-        height={SIGNATURE_HEIGHT}
-        aria-label="Assinatura"
-        className="h-44 w-full touch-none rounded-md border border-dashed border-zinc-400 bg-white"
-        onPointerDown={(event) => {
-          event.currentTarget.setPointerCapture(event.pointerId);
-          drawingRef.current = true;
-          strokesRef.current = [...strokesRef.current, [pointFromEvent(event)]];
-          redraw();
-          onChange(true);
-        }}
-        onPointerMove={(event) => {
-          if (!drawingRef.current) return;
-          const point = pointFromEvent(event);
-          const strokes = strokesRef.current;
-          const current = strokes[strokes.length - 1];
-          const last = current[current.length - 1];
-          // Afina os pontos p/ o payload ficar leve (limite no servidor).
-          if (Math.hypot(point[0] - last[0], point[1] - last[1]) < 2) return;
-          current.push(point);
-          redraw();
-        }}
-        onPointerUp={() => {
-          drawingRef.current = false;
-        }}
-        onPointerCancel={() => {
-          drawingRef.current = false;
-        }}
-      />
-      <button
-        type="button"
-        className={`${btnSecondaryCls} mt-2`}
-        onClick={() => {
-          strokesRef.current = [];
-          redraw();
-          onChange(false);
-        }}
-      >
-        Limpar assinatura
-      </button>
-    </div>
-  );
-}
 
 export default function PortalPage({ params }: { params: Promise<{ qrToken: string }> }) {
   const { qrToken } = use(params);

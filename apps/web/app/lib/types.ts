@@ -132,7 +132,7 @@ export type ServiceOrderStatus = (typeof SERVICE_ORDER_STATUSES)[number];
 export const SERVICE_ORDER_PRIORITIES = ['baixa', 'normal', 'alta', 'urgente'] as const;
 export type ServiceOrderPriority = (typeof SERVICE_ORDER_PRIORITIES)[number];
 
-export type ApprovalChannel = 'portal' | 'presencial';
+export type ApprovalChannel = 'portal' | 'portal_login' | 'presencial';
 export type AttachmentKind = 'before' | 'after' | 'signature' | 'document';
 
 export interface WarrantyAlert {
@@ -454,6 +454,9 @@ export interface User {
   email: string;
   name: string;
   is_active: boolean;
+  /** F10: vinculo com customers (so papel customer); null = sem acesso ao portal logado. */
+  customer_id: string | null;
+  customer_name?: string | null;
   created_at: string;
   updated_at: string;
   roles: Role[];
@@ -465,4 +468,57 @@ export interface Me extends User {
   branch_id: string | null;
   tenant: { id: string; slug: string; name: string };
   permissions: string[];
+}
+
+/** F10: portal logado do cliente (/portal/me/*). */
+export interface PortalMe {
+  user: { id: string; name: string; email: string };
+  customer: Customer;
+  roles: Role[];
+}
+
+export interface PortalDashboard {
+  customer: Customer;
+  counts: {
+    assets: number;
+    locations: number;
+    service_orders: number;
+    pending_quotes: number;
+    open_invoices: number;
+    open_amount_cents: number;
+  };
+}
+
+export interface PortalAsset extends Omit<Asset, 'qr_token' | 'notes' | 'tenant_id'> {
+  location_label: string | null;
+}
+
+export interface PortalServiceOrder
+  extends Omit<
+    ServiceOrder,
+    | 'tenant_id' | 'branch_id' | 'technician_id' | 'technician_name'
+    | 'customer_name' | 'commission_rate_bps' | 'commission_cents' | 'approved_ip'
+  > {
+  asset_category?: string | null;
+  location_label?: string | null;
+  location_maps_url?: string | null;
+}
+
+export interface PortalServiceOrderDetail extends PortalServiceOrder {
+  items: Array<Omit<ServiceOrderItem, 'unit_cost_cents' | 'catalog_item_id'>>;
+  attachments: Array<Omit<ServiceOrderAttachment, 'storage_key' | 'uploaded_by'>>;
+}
+
+export interface PortalFinancialEntry extends FinancialEntry {
+  open_amount_cents: number;
+  service_order_code: number | null;
+}
+
+export interface PortalApproveResponse {
+  status: ServiceOrderStatus;
+  service_order_code: number;
+  approved_by_name: string;
+  approved_at: string;
+  approval_channel: ApprovalChannel;
+  total_cents: number;
 }

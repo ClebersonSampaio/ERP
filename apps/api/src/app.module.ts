@@ -7,6 +7,7 @@ import { JwtAuthGuard, RolesGuard, TenantBranchGuard } from './auth/guards';
 import { AssetsController } from './assets/assets.controller';
 import { BranchesController } from './branches/branches.controller';
 import { CatalogItemsController, StockMovementsController } from './catalog/catalog.controller';
+import { CustomerPortalController } from './customer-portal/customer-portal.controller';
 import { CustomersController } from './customers/customers.controller';
 import { DatabaseService } from './db/database.service';
 import { FinancialEntriesController } from './financial/financial.controller';
@@ -31,6 +32,7 @@ import { UsersController } from './users/users.controller';
     SalesController,
     FinancialEntriesController,
     UsersController,
+    CustomerPortalController,
   ],
   providers: [
     DatabaseService,

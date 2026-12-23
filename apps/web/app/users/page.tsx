@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { apiFetch, errorMessage, qs } from '../lib/api';
-import type { Branch, Role, User } from '../lib/types';
+import type { Branch, Customer, Role, User } from '../lib/types';
 import {
   btnCls,
   btnDangerCls,
@@ -34,6 +34,8 @@ interface UserForm {
   password: string;
   role: Role;
   branchId: string;
+  /** F10: vinculo com o cliente (papel customer -> /portal/me/*). */
+  customerId: string;
   isActive: boolean;
 }
 
@@ -43,6 +45,7 @@ const emptyForm: UserForm = {
   password: '',
   role: 'attendant',
   branchId: '',
+  customerId: '',
   isActive: true,
 };
 
@@ -50,6 +53,7 @@ export default function UsersPage() {
   const ready = useRequireAuth(['admin']);
   const [users, setUsers] = useState<User[] | null>(null);
   const [branches, setBranches] = useState<Branch[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
   const [activeFilter, setActiveFilter] = useState('');
@@ -62,14 +66,16 @@ export default function UsersPage() {
 
   const load = useCallback(async () => {
     try {
-      const [list, branchList] = await Promise.all([
+      const [list, branchList, customerList] = await Promise.all([
         apiFetch<User[]>(
           `/users${qs({ search: search || undefined, role: roleFilter || undefined, isActive: activeFilter || undefined, limit: 100 })}`,
         ),
         apiFetch<Branch[]>('/branches'),
+        apiFetch<Customer[]>(`/customers${qs({ limit: 100 })}`),
       ]);
       setUsers(list);
       setBranches(branchList);
+      setCustomers(customerList);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -95,6 +101,7 @@ export default function UsersPage() {
       password: '',
       role: user.roles[0] ?? 'attendant',
       branchId: user.role_assignments[0]?.branch_id ?? '',
+      customerId: user.customer_id ?? '',
       isActive: user.is_active,
     });
     setResetPassword('');
@@ -124,6 +131,7 @@ export default function UsersPage() {
       email: form.email.trim(),
       role: form.role,
       branchId: form.branchId || null,
+      customerId: form.role === 'customer' ? form.customerId || null : null,
       isActive: form.isActive,
     };
     if (editing) {
@@ -236,6 +244,7 @@ export default function UsersPage() {
                     <td className="py-2 pr-3">{user.email}</td>
                     <td className="py-2 pr-3">
                       {user.roles.map((role) => ROLE_LABELS[role]).join(', ') || '—'}
+                      {user.customer_name ? ` · ${user.customer_name}` : ''}
                     </td>
                     <td className="py-2 pr-3">{user.is_active ? 'Ativo' : 'Inativo'}</td>
                     <td className="py-2">
@@ -334,6 +343,22 @@ export default function UsersPage() {
               ))}
             </select>
           </Field>
+          {form.role === 'customer' && (
+            <Field label="Cliente vinculado (área do cliente)">
+              <select
+                className={inputCls}
+                value={form.customerId}
+                onChange={(e) => setForm({ ...form, customerId: e.target.value })}
+              >
+                <option value="">Sem vínculo (sem acesso ao portal)</option>
+                {customers.map((customer) => (
+                  <option key={customer.id} value={customer.id}>
+                    {customer.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
           <label className="flex items-center gap-2 text-sm text-zinc-700">
             <input
               type="checkbox"

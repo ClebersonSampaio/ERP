@@ -342,7 +342,8 @@ test('isolamento: admin de outro tenant nao ve nem edita; customer sem area inte
   assert.equal(customerLogin.status, 200);
   const me = await call('GET', '/auth/me', { token: customerLogin.json.accessToken });
   assert.deepEqual(me.json.roles, ['customer']);
-  assert.deepEqual(me.json.permissions, []);
+  // F10: customer tem permissoes do portal logado, nenhuma interna.
+  assert.deepEqual(me.json.permissions, ['portal:approve', 'portal:financial:read', 'portal:read']);
   assert.equal((await call('GET', '/branches', { token: customerLogin.json.accessToken })).status, 403);
   assert.equal((await call('GET', '/users', { token: customerLogin.json.accessToken })).status, 403);
 });

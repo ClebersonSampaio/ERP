@@ -5,6 +5,8 @@ export interface TenantContext {
   tenantId: string;
   branchId?: string | null;
   userId?: string | null;
+  /** F10: cliente do portal logado (policies restritivas da migration 0007). */
+  customerId?: string | null;
 }
 
 @Injectable()
@@ -31,8 +33,9 @@ export class DatabaseService implements OnModuleDestroy {
       await client.query(
         `select set_config('app.tenant_id', $1, true),
                 set_config('app.branch_id', $2, true),
-                set_config('app.user_id', $3, true)`,
-        [ctx.tenantId, ctx.branchId ?? '', ctx.userId ?? ''],
+                set_config('app.user_id', $3, true),
+                set_config('app.customer_id', $4, true)`,
+        [ctx.tenantId, ctx.branchId ?? '', ctx.userId ?? '', ctx.customerId ?? ''],
       );
       const result = await fn(client);
       await client.query('commit');
@@ -60,6 +63,7 @@ export class DatabaseService implements OnModuleDestroy {
         `select set_config('app.tenant_id', '', true),
                 set_config('app.branch_id', '', true),
                 set_config('app.user_id', '', true),
+                set_config('app.customer_id', '', true),
                 set_config('app.qr_token', $1, true)`,
         [qrToken],
       );

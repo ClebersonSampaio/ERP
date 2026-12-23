@@ -42,7 +42,7 @@ export default function LoginPage() {
       const me = await fetchMe();
       if (!me.roles.some((role) => role !== 'customer')) {
         clearTokens();
-        setError('Este usuário é cliente e não tem acesso à área interna. Use o link/QR do equipamento.');
+        setError('Este usuário é cliente e não tem acesso à área interna. Use a Área do Cliente em /portal/login.');
         return;
       }
       router.replace(nextPath());

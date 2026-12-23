@@ -71,6 +71,15 @@ function parseSignature(body: JsonBody): { svg: string; sizeBytes: number } {
   return { svg, sizeBytes: Buffer.byteLength(svg, 'utf8') };
 }
 
+/** F10: assinatura opcional (aprovacao logada); ausente -> null. */
+export function parseOptionalSignature(
+  body: JsonBody,
+): { signatureSvg: string; signatureSizeBytes: number } | null {
+  if (body.signature === undefined || body.signature === null) return null;
+  const { svg, sizeBytes } = parseSignature(body);
+  return { signatureSvg: svg, signatureSizeBytes: sizeBytes };
+}
+
 export function parsePublicApprove(body: JsonBody): PublicApproveDto {
   if (body.accepted !== true) {
     throw new BadRequestException('accepted must be true to approve the quote');

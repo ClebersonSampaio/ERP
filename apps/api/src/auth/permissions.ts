@@ -7,7 +7,7 @@ import type { Role } from './auth.types';
  * RolesGuard da API. Ao mudar um @Roles, atualize aqui.
  */
 export const ALL_ROLES: Role[] = ['admin', 'manager', 'attendant', 'technician', 'customer'];
-/** Papeis internos (customer so usa o portal publico por QR). */
+/** Papeis internos (customer usa o portal logado /portal/me/* e o QR publico). */
 export const STAFF_ROLES: Role[] = ['admin', 'manager', 'attendant', 'technician'];
 
 const MANAGER_PERMISSIONS = [
@@ -69,7 +69,11 @@ export const ROLE_PERMISSIONS: Record<Role, string[]> = {
     'service_orders:read',
     'service_orders:write',
   ],
-  customer: [],
+  customer: [
+    'portal:read',
+    'portal:approve',
+    'portal:financial:read',
+  ],
 };
 
 export function permissionsForRoles(roles: Role[]): string[] {

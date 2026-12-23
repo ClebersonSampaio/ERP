@@ -4,8 +4,9 @@ import { NextResponse, type NextRequest } from 'next/server';
  * F9: guard de rotas internas. Os tokens vivem no localStorage; o
  * middleware le o cookie-espelho `erp.roles` (so papeis, ver lib/api.ts)
  * para redirecionar antes de renderizar. E protecao de UI/navegacao --
- * a autorizacao de verdade e o RBAC da API. Portal publico (/portal/*)
- * e /login continuam publicos; /api e proxy p/ a API.
+ * a autorizacao de verdade e o RBAC da API. Portal do cliente (/portal/*:
+ * QR publico F8 + login/dashboard F10 com guard client proprio) e /login
+ * continuam fora do middleware; /api e proxy p/ a API.
  */
 const STAFF = ['admin', 'manager', 'attendant', 'technician'];
 const POS_ROLES = ['admin', 'manager', 'attendant'];

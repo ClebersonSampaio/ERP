@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { DatabaseService } from '../db/database.service';
@@ -19,12 +24,28 @@ interface RoleRow {
 export class AuthService {
   constructor(private readonly db: DatabaseService) {}
 
-  async login(input: {
+  login(input: {
     tenantSlug: string;
     email: string;
     password: string;
     branchId?: string;
   }): Promise<TokenPair> {
+    return this.loginInternal(input, false);
+  }
+
+  /** F10: login do portal -- mesmo fluxo, mas exige papel customer. */
+  portalLogin(input: {
+    tenantSlug: string;
+    email: string;
+    password: string;
+  }): Promise<TokenPair> {
+    return this.loginInternal(input, true);
+  }
+
+  private async loginInternal(
+    input: { tenantSlug: string; email: string; password: string; branchId?: string },
+    portal: boolean,
+  ): Promise<TokenPair> {
     const [tenant] = await this.db.query<{ id: string }>(
       'select id from tenants where slug = $1',
       [input.tenantSlug?.toLowerCase()],
@@ -44,12 +65,31 @@ export class AuthService {
         throw new UnauthorizedException('invalid credentials');
       }
       const authUser = await this.resolveUser(client, tenant.id, user.id, input.branchId);
+      if (portal) this.assertCustomerRole(authUser);
       return this.issueTokens(client, authUser);
     });
   }
 
+  refresh(refreshToken: string): Promise<TokenPair> {
+    return this.refreshInternal(refreshToken, false);
+  }
+
+  /** F10: refresh do portal -- rotacao identica, exigindo papel customer. */
+  portalRefresh(refreshToken: string): Promise<TokenPair> {
+    return this.refreshInternal(refreshToken, true);
+  }
+
+  private assertCustomerRole(user: AuthUser): void {
+    if (!user.roles.includes('customer')) {
+      throw new ForbiddenException({
+        message: 'this account is not a customer account; use the internal login',
+        code: 'not_customer',
+      });
+    }
+  }
+
   /** Rotacao: refresh usado e revogado e substituido; reuso revoga todos do usuario. */
-  async refresh(refreshToken: string): Promise<TokenPair> {
+  private async refreshInternal(refreshToken: string, portal: boolean): Promise<TokenPair> {
     const parsed = this.parseRefreshToken(refreshToken);
     const result = await this.db.withTenant(
       { tenantId: parsed.tenantId },
@@ -80,6 +120,7 @@ export class AuthService {
           throw new UnauthorizedException('refresh token expired');
         }
         const authUser = await this.resolveUser(client, parsed.tenantId, stored.user_id, parsed.branchId);
+        if (portal) this.assertCustomerRole(authUser);
         const pair = await this.issueTokens(client, authUser);
         const newId = this.parseRefreshToken(pair.refreshToken).id;
         await client.query(
@@ -109,7 +150,7 @@ export class AuthService {
       { tenantId: user.tenantId, branchId: user.branchId, userId: user.userId },
       async (client) => {
         const { rows } = await client.query<Record<string, unknown>>(
-          `select u.id, u.tenant_id, u.email, u.name, u.is_active,
+          `select u.id, u.tenant_id, u.email, u.name, u.is_active, u.customer_id,
                   u.created_at, u.updated_at,
                   json_build_object('id', t.id, 'slug', t.slug, 'name', t.name) as tenant,
                   coalesce(
@@ -141,6 +182,119 @@ export class AuthService {
         };
       },
     );
+  }
+
+
+  /**
+   * F10 magic link: pede um token curto de uso unico p/ o e-mail.
+   * Resposta sempre generica (anti-enumeracao): nao revela se o tenant,
+   * o usuario ou o vinculo customer existem. O token cru NUNCA volta na
+   * resposta nem vai p/ log; so o hash fica no banco. Entrega: POST p/
+   * PORTAL_MAGIC_LINK_WEBHOOK_URL (env; header x-webhook-secret se
+   * PORTAL_MAGIC_LINK_WEBHOOK_SECRET definido) com {email, tenantSlug,
+   * token, expiresAt, magicLinkUrl?} -- quem opera pluga o provedor de
+   * e-mail/WhatsApp nesse webhook. Sem webhook, o token e criado mas nao
+   * entregue (login por senha continua disponivel).
+   */
+  async requestMagicLink(input: { tenantSlug: string; email: string }): Promise<void> {
+    const tenantSlug = input.tenantSlug?.trim().toLowerCase();
+    const email = input.email?.trim().toLowerCase();
+    if (!tenantSlug || !email) return;
+    const [tenant] = await this.db.query<{ id: string }>(
+      'select id from tenants where slug = $1',
+      [tenantSlug],
+    );
+    if (!tenant) return;
+    const ttlMinutes = Math.min(
+      60,
+      Math.max(1, Number(process.env.PORTAL_MAGIC_LINK_TTL_MINUTES) || 15),
+    );
+    const delivery = await this.db.withTenant({ tenantId: tenant.id }, async (client) => {
+      const { rows } = await client.query<{ id: string }>(
+        `select u.id from users u
+          where lower(u.email) = $1 and u.is_active and u.customer_id is not null
+            and exists (select 1 from user_roles ur
+                         where ur.user_id = u.id and ur.role = 'customer')`,
+        [email],
+      );
+      if (!rows[0]) return null;
+      // Um link vivo por usuario: pedir de novo invalida o anterior.
+      await client.query(
+        'update portal_magic_links set used_at = now() where user_id = $1 and used_at is null',
+        [rows[0].id],
+      );
+      const secret = randomBytes(32).toString('base64url');
+      const { rows: inserted } = await client.query<{ id: string; expires_at: Date }>(
+        `insert into portal_magic_links (tenant_id, user_id, token_hash, expires_at)
+         values ($1, $2, $3, now() + ($4 || ' minutes')::interval)
+         returning id, expires_at`,
+        [tenant.id, rows[0].id, sha256(secret), String(ttlMinutes)],
+      );
+      return {
+        token: `${tenant.id}.${inserted[0].id}.${secret}`,
+        expiresAt: inserted[0].expires_at,
+      };
+    });
+    if (!delivery) return;
+    const webhookUrl = process.env.PORTAL_MAGIC_LINK_WEBHOOK_URL?.trim();
+    if (!webhookUrl) return;
+    const webUrl = process.env.PORTAL_WEB_URL?.trim().replace(/\/+$/, '');
+    try {
+      await fetch(webhookUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(process.env.PORTAL_MAGIC_LINK_WEBHOOK_SECRET
+            ? { 'x-webhook-secret': process.env.PORTAL_MAGIC_LINK_WEBHOOK_SECRET }
+            : {}),
+        },
+        body: JSON.stringify({
+          email,
+          tenantSlug,
+          token: delivery.token,
+          expiresAt: delivery.expiresAt,
+          ...(webUrl
+            ? { magicLinkUrl: `${webUrl}/portal/login?magicToken=${encodeURIComponent(delivery.token)}` }
+            : {}),
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Sem detalhe (e sem token) no log; o cliente pode pedir de novo.
+      console.error('portal magic link delivery failed');
+    }
+  }
+
+  /** Consome o magic link (uso unico, lock) e emite o par de tokens. */
+  async consumeMagicLink(token: string): Promise<TokenPair> {
+    const [tenantId, id, secret] = (token ?? '').split('.');
+    if (!tenantId || !id || !secret) {
+      throw new UnauthorizedException('invalid or expired magic link');
+    }
+    return this.db.withTenant({ tenantId }, async (client) => {
+      const { rows } = await client.query<{
+        user_id: string;
+        token_hash: string;
+        expires_at: Date;
+        used_at: Date | null;
+      }>(
+        'select user_id, token_hash, expires_at, used_at from portal_magic_links where id = $1 for update',
+        [id],
+      );
+      const stored = rows[0];
+      if (
+        !stored
+        || stored.token_hash !== sha256(secret)
+        || stored.used_at
+        || stored.expires_at.getTime() <= Date.now()
+      ) {
+        throw new UnauthorizedException('invalid or expired magic link');
+      }
+      await client.query('update portal_magic_links set used_at = now() where id = $1', [id]);
+      const authUser = await this.resolveUser(client, tenantId, stored.user_id, null);
+      this.assertCustomerRole(authUser);
+      return this.issueTokens(client, authUser);
+    });
   }
 
   private async resolveUser(

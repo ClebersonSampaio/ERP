@@ -379,3 +379,70 @@ export interface SaleDetail extends Sale {
   payments: SalePayment[];
   financial_entries: FinancialEntry[];
 }
+
+/** Portal publico do cliente (F8): GET /public/assets/:qrToken mascarado. */
+export interface PublicPortalQuoteItem {
+  type: CatalogItemType;
+  description: string;
+  sku: string | null;
+  quantity: number;
+  unit_price_cents: number;
+  discount_cents: number;
+  line_total_cents: number;
+}
+
+export interface PublicPortal {
+  asset: {
+    category: string | null;
+    brand: string | null;
+    model: string | null;
+    status: AssetStatus;
+    serial_number_masked: string;
+    purchased_at: string | null;
+    warranty_until: string | null;
+  };
+  customer: { name_masked: string };
+  tenant: { name: string };
+  warranty: {
+    active: boolean;
+    until: string | null;
+    source: 'service_order' | 'asset' | null;
+    service_order_code: number | null;
+  };
+  service_orders: Array<{
+    code: number;
+    status: ServiceOrderStatus;
+    opened_at: string;
+    completed_at: string | null;
+    warranty_until: string | null;
+    total_cents: number;
+  }>;
+  open_quote: {
+    code: number;
+    status: ServiceOrderStatus;
+    opened_at: string;
+    reported_issue: string | null;
+    found_issue: string | null;
+    items: PublicPortalQuoteItem[];
+    parts_total_cents: number;
+    services_total_cents: number;
+    total_cents: number;
+  } | null;
+  approved_quote: {
+    code: number;
+    status: ServiceOrderStatus;
+    approved_by_name_masked: string;
+    approved_at: string;
+    approval_channel: ApprovalChannel;
+    total_cents: number;
+  } | null;
+}
+
+export interface PublicApproveResponse {
+  status: ServiceOrderStatus;
+  service_order_code: number;
+  approved_by_name: string;
+  approved_at: string;
+  approval_channel: ApprovalChannel;
+  total_cents: number;
+}

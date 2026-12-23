@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { Audit } from '../audit/audit.interceptor';
 import type { AuthUser, Role } from '../auth/auth.types';
-import { CurrentUser, Public, Roles } from '../auth/decorators';
+import { CurrentUser, Roles } from '../auth/decorators';
 import {
   asBody,
   assertUuid,
@@ -282,61 +282,6 @@ export class AssetsController {
         [id],
       );
       if (!rows[0]) throw new NotFoundException('asset not found');
-    });
-  }
-}
-
-const maskSerial = (serial: string): string =>
-  serial.length <= 4 ? '***' : `***${serial.slice(-4)}`;
-
-const maskName = (name: string): string => {
-  const [first, second] = name.trim().split(/\s+/);
-  if (!second) return `${first.slice(0, 2)}***`;
-  return `${first} ${second[0]}***`;
-};
-
-/** QR publico: so dados mascarados, sem documento/endereco/contatos. */
-@Controller('public/assets')
-export class PublicAssetsController {
-  constructor(private readonly db: DatabaseService) {}
-
-  @Public()
-  @Get(':qrToken')
-  async byQrToken(@Param('qrToken') qrToken: string): Promise<Row> {
-    if (!/^[A-Za-z0-9_-]{20,128}$/.test(qrToken)) {
-      throw new NotFoundException('asset not found');
-    }
-    return this.db.withPublicQrToken(qrToken, async (client) => {
-      const { rows } = await client.query<{
-        category: string | null;
-        brand: string | null;
-        model: string | null;
-        status: string;
-        serial_number: string;
-        customer_name: string;
-        tenant_name: string;
-      }>(
-        `select a.category, a.brand, a.model, a.status, a.serial_number,
-                c.name as customer_name, t.name as tenant_name
-         from assets a
-         join customers c on c.tenant_id = a.tenant_id and c.id = a.customer_id
-         join tenants t on t.id = a.tenant_id
-         where a.qr_token = $1`,
-        [qrToken],
-      );
-      if (!rows[0]) throw new NotFoundException('asset not found');
-      const row = rows[0];
-      return {
-        asset: {
-          category: row.category,
-          brand: row.brand,
-          model: row.model,
-          status: row.status,
-          serial_number_masked: maskSerial(row.serial_number),
-        },
-        customer: { name_masked: maskName(row.customer_name) },
-        tenant: { name: row.tenant_name },
-      };
     });
   }
 }

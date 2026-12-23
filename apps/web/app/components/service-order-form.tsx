@@ -529,7 +529,19 @@ export default function ServiceOrderForm({ orderId }: { orderId?: string }) {
       const result = await apiFetch<DownloadUrlResponse>(
         `/service-orders/${orderId}/attachments/${attachment.id}/download-url`,
       );
-      window.open(result.download_url, '_blank', 'noopener,noreferrer');
+      if (result.download_url.startsWith('data:')) {
+        // Anexo inline (assinatura do portal): navegador bloqueia abrir
+        // data URL direto, entao abre via blob URL.
+        const [meta, base64] = result.download_url.split(',');
+        const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+        const blobUrl = URL.createObjectURL(
+          new Blob([bytes], { type: meta.split(':')[1]?.split(';')[0] }),
+        );
+        window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      } else {
+        window.open(result.download_url, '_blank', 'noopener,noreferrer');
+      }
     } catch (err) {
       setError(errorMessage(err));
     }

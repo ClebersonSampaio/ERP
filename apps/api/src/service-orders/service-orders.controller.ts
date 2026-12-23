@@ -30,6 +30,7 @@ import {
   optString,
   parsePagination,
 } from '../common/validation';
+import { clientIp, type HttpRequestLike } from '../common/client-ip';
 import { DatabaseService } from '../db/database.service';
 import { presignS3Url, s3ConfigFromEnv } from './s3-presign';
 import {
@@ -99,8 +100,11 @@ function mapItem(row: Row): Row {
 }
 
 function mapAttachment(row: Row): Row {
+  // inline_data (assinatura do portal, F8) so sai via download-url.
+  const rest = { ...row };
+  delete rest.inline_data;
   return {
-    ...row,
+    ...rest,
     size_bytes: row.size_bytes === null ? null : Number(row.size_bytes),
   };
 }
@@ -457,19 +461,6 @@ function assertCommissionRole(user: AuthUser): void {
   if (!user.roles.some((role) => COMMISSION_ROLES.includes(role))) {
     throw new ForbiddenException('commissionRateBps requires admin or manager');
   }
-}
-
-interface HttpRequestLike {
-  ip?: string;
-  socket?: { remoteAddress?: string };
-}
-
-/** IP observado no servidor (nunca o informado pelo cliente no body). */
-function clientIp(req: HttpRequestLike): string | null {
-  const raw = req.ip ?? req.socket?.remoteAddress ?? null;
-  if (!raw) return null;
-  const normalized = raw.replace(/^::ffff:/, '');
-  return /^[0-9a-fA-F:.]+$/.test(normalized) ? normalized : null;
 }
 
 @Controller('service-orders')
@@ -1126,7 +1117,10 @@ export class ServiceOrdersController {
     });
   }
 
-  /** URL pre-assinada de download (GET), so p/ anexo ja confirmado. */
+  /**
+   * URL de download (GET), so p/ anexo ja confirmado: pre-assinada do S3,
+   * ou data URL p/ anexo inline (assinatura do portal, F8, sem S3).
+   */
   @Get(':id/attachments/:attachmentId/download-url')
   @Roles(...READ_ROLES)
   downloadUrl(
@@ -1136,13 +1130,6 @@ export class ServiceOrdersController {
   ): Promise<Row> {
     assertUuid(id);
     assertUuid(attachmentId, 'attachmentId');
-    const config = s3ConfigFromEnv();
-    if (!config) {
-      throw new ServiceUnavailableException({
-        message: 'S3 storage is not configured (S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY)',
-        code: 's3_not_configured',
-      });
-    }
     return this.db.withTenant(ctx(user), async (client) => {
       const { rows } = await client.query<Row>(
         'select * from service_order_attachments where id = $1 and service_order_id = $2',
@@ -1153,6 +1140,21 @@ export class ServiceOrdersController {
         throw new ConflictException({
           message: 'attachment upload was not confirmed yet',
           code: 'attachment_not_uploaded',
+        });
+      }
+      if (typeof rows[0].inline_data === 'string' && rows[0].inline_data) {
+        const encoded = Buffer.from(rows[0].inline_data, 'utf8').toString('base64');
+        return {
+          attachment: mapAttachment(rows[0]),
+          download_url: `data:${rows[0].content_type as string};base64,${encoded}`,
+          expires_at: null,
+        };
+      }
+      const config = s3ConfigFromEnv();
+      if (!config) {
+        throw new ServiceUnavailableException({
+          message: 'S3 storage is not configured (S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY)',
+          code: 's3_not_configured',
         });
       }
       const presigned = presignS3Url(config, 'GET', rows[0].storage_key as string);

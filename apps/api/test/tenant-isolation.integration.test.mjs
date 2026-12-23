@@ -42,6 +42,8 @@ before(async () => {
     'grant select, insert, update, delete on tenants, branches, users, user_roles, refresh_tokens to erp_app',
   );
   await admin.query('grant select, insert on audit_logs to erp_app');
+  // F8: a policy de insert publico em audit_logs consulta assets (QR).
+  await admin.query('grant select on assets to erp_app');
 
   const mkTenant = async (slug, email) => {
     const { rows: [tenant] } = await admin.query(

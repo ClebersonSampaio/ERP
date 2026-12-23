@@ -13,12 +13,16 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string | null;
   readonly details: Record<string, unknown>;
+  /** Segundos do Retry-After em respostas 429 (rate limit), se houver. */
+  readonly retryAfterSeconds: number | null;
 
   constructor(status: number, message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
     this.details = details;
     this.code = typeof details.code === 'string' ? details.code : null;
+    this.retryAfterSeconds =
+      typeof details.retry_after_seconds === 'number' ? details.retry_after_seconds : null;
   }
 }
 

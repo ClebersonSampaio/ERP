@@ -41,6 +41,8 @@ before(async () => {
           customers, service_locations, assets to erp_app`,
   );
   await admin.query('grant select, insert on audit_logs to erp_app');
+  // F8: o GET publico do QR tambem le OS/itens do equipamento (portal).
+  await admin.query('grant select on service_orders, service_order_items to erp_app');
 
   const mkTenant = async (slug, email) => {
     const { rows: [tenant] } = await admin.query(

@@ -4,7 +4,7 @@ import { AuditInterceptor } from './audit/audit.interceptor';
 import { AuthController } from './auth/auth.controller';
 import { AuthService } from './auth/auth.service';
 import { JwtAuthGuard, RolesGuard, TenantBranchGuard } from './auth/guards';
-import { AssetsController, PublicAssetsController } from './assets/assets.controller';
+import { AssetsController } from './assets/assets.controller';
 import { BranchesController } from './branches/branches.controller';
 import { CatalogItemsController, StockMovementsController } from './catalog/catalog.controller';
 import { CustomersController } from './customers/customers.controller';
@@ -12,6 +12,7 @@ import { DatabaseService } from './db/database.service';
 import { FinancialEntriesController } from './financial/financial.controller';
 import { HealthController } from './health/health.controller';
 import { CashRegistersController, SalesController } from './pos/pos.controller';
+import { PublicAssetsController } from './public-portal/public-portal.controller';
 import { ServiceOrdersController } from './service-orders/service-orders.controller';
 
 @Module({

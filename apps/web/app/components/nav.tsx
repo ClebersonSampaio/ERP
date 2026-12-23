@@ -23,7 +23,7 @@ export default function Nav({ children }: { children: ReactNode }) {
     setRoles(getRoles());
   }, [pathname]);
 
-  if (pathname === '/login') return <>{children}</>;
+  if (pathname === '/login' || pathname.startsWith('/portal/')) return <>{children}</>;
 
   async function handleLogout() {
     await logout();

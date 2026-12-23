@@ -1,31 +1,81 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: erp_postgres
+    container_name: erp_prod_postgres
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: erp_db
-      POSTGRES_USER: erp_user
-      POSTGRES_PASSWORD: erp_password
-    ports:
-      - "5432:5432"
+      POSTGRES_DB: ${POSTGRES_DB:-erp_db}
+      POSTGRES_USER: ${POSTGRES_USER:-erp_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata_prod:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U erp_user -d erp_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-erp_user} -d ${POSTGRES_DB:-erp_db}"]
       interval: 5s
       timeout: 5s
       retries: 10
+    networks:
+      - erp_net
 
   redis:
     image: redis:7-alpine
-    container_name: erp_redis
-    ports:
-      - "6379:6379"
+    container_name: erp_prod_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata_prod:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10
+    networks:
+      - erp_net
+
+  api:
+    image: ghcr.io/${GHCR_OWNER:-clebersonsampaio}/erp-api:${API_TAG:-latest}
+    container_name: erp_prod_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - erp_net
+
+  web:
+    image: ghcr.io/${GHCR_OWNER:-clebersonsampaio}/erp-web:${WEB_TAG:-latest}
+    container_name: erp_prod_web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - erp_net
 
 volumes:
-  pgdata:
+  pgdata_prod:
+  redisdata_prod:
+
+networks:
+  erp_net:

@@ -9,7 +9,9 @@ import { BranchesController } from './branches/branches.controller';
 import { CatalogItemsController, StockMovementsController } from './catalog/catalog.controller';
 import { CustomersController } from './customers/customers.controller';
 import { DatabaseService } from './db/database.service';
+import { FinancialEntriesController } from './financial/financial.controller';
 import { HealthController } from './health/health.controller';
+import { CashRegistersController, SalesController } from './pos/pos.controller';
 import { ServiceOrdersController } from './service-orders/service-orders.controller';
 
 @Module({
@@ -23,6 +25,9 @@ import { ServiceOrdersController } from './service-orders/service-orders.control
     CatalogItemsController,
     StockMovementsController,
     ServiceOrdersController,
+    CashRegistersController,
+    SalesController,
+    FinancialEntriesController,
   ],
   providers: [
     DatabaseService,

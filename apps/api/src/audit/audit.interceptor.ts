@@ -36,6 +36,12 @@ const AUDITABLE_TABLES = new Set([
   'service_orders',
   'service_order_items',
   'service_order_attachments',
+  'cash_registers',
+  'cash_movements',
+  'sales',
+  'sale_items',
+  'sale_payments',
+  'financial_entries',
 ]);
 const ACTION_BY_METHOD: Record<string, string> = {
   POST: 'create',

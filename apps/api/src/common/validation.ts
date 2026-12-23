@@ -75,6 +75,21 @@ export function optNumber(
   return value;
 }
 
+/** Inteiro opcional (centavos, contagens); ausente -> undefined, null -> null. */
+export function optInt(
+  body: JsonBody,
+  field: string,
+  min: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number | null | undefined {
+  const value = optNumber(body, field, min, max);
+  if (value === undefined || value === null) return value;
+  if (!Number.isInteger(value)) {
+    throw new BadRequestException(`${field} must be an integer`);
+  }
+  return value;
+}
+
 export function optEnum<T extends string>(
   body: JsonBody,
   field: string,

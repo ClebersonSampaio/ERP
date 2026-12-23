@@ -6,6 +6,7 @@ import { AuthService } from './auth/auth.service';
 import { JwtAuthGuard, RolesGuard, TenantBranchGuard } from './auth/guards';
 import { AssetsController, PublicAssetsController } from './assets/assets.controller';
 import { BranchesController } from './branches/branches.controller';
+import { CatalogItemsController, StockMovementsController } from './catalog/catalog.controller';
 import { CustomersController } from './customers/customers.controller';
 import { DatabaseService } from './db/database.service';
 import { HealthController } from './health/health.controller';
@@ -18,6 +19,8 @@ import { HealthController } from './health/health.controller';
     CustomersController,
     AssetsController,
     PublicAssetsController,
+    CatalogItemsController,
+    StockMovementsController,
   ],
   providers: [
     DatabaseService,

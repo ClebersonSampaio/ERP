@@ -1,0 +1,11 @@
+{
+  "expo": {
+    "name": "ERP",
+    "slug": "erp",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "plugins": [
+      "expo-sqlite"
+    ]
+  }
+}

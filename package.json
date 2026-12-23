@@ -1,0 +1,25 @@
+{
+  "name": "erp",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @erp/shared && npm run build -w @erp/api && npm run build -w @erp/web && npm run build -w @erp/mobile",
+    "lint": "npm run lint --workspaces --if-present",
+    "dev:api": "npm run start:dev -w @erp/api",
+    "dev:web": "npm run dev -w @erp/web",
+    "dev:mobile": "npm run start -w @erp/mobile"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.28.0",
+    "eslint": "^9.28.0",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.33.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

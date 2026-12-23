@@ -1,0 +1,23 @@
+{
+  "name": "@erp/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "lint": "eslint App.tsx index.ts src",
+    "start": "expo start"
+  },
+  "dependencies": {
+    "@erp/shared": "*",
+    "expo": "~53.0.9",
+    "expo-sqlite": "~15.2.14",
+    "react": "19.0.0",
+    "react-native": "0.79.2"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.26.0",
+    "@types/react": "~19.0.10",
+    "babel-preset-expo": "~13.0.0"
+  }
+}

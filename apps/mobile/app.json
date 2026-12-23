@@ -1,11 +1,26 @@
 {
   "expo": {
-    "name": "ERP",
-    "slug": "erp",
-    "version": "0.1.0",
+    "name": "ERP Técnico",
     "orientation": "portrait",
     "plugins": [
-      "expo-sqlite"
-    ]
+      "expo-sqlite",
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Permitir que o ERP use a câmera para ler o QR Code do equipamento."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Permitir que o ERP use a câmera para fotografar antes/depois da OS.",
+          "photosPermission": "Permitir que o ERP acesse fotos para anexar antes/depois da OS."
+        }
+      ]
+    ],
+    "scheme": "erp",
+    "slug": "erp",
+    "version": "0.1.0"
   }
 }

@@ -45,6 +45,35 @@ export class DatabaseService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Consulta publica por QR: transacao sem tenant, so com app.qr_token.
+   * As policies da F2 expoem apenas o asset daquele token e seu cliente.
+   */
+  async withPublicQrToken<T>(
+    qrToken: string,
+    fn: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query(
+        `select set_config('app.tenant_id', '', true),
+                set_config('app.branch_id', '', true),
+                set_config('app.user_id', '', true),
+                set_config('app.qr_token', $1, true)`,
+        [qrToken],
+      );
+      const result = await fn(client);
+      await client.query('commit');
+      return result;
+    } catch (error) {
+      await client.query('rollback').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async onModuleDestroy(): Promise<void> {
     await this.pool.end();
   }

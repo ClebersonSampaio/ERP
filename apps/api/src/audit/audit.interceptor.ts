@@ -23,7 +23,15 @@ export interface AuditMeta {
 export const Audit = (entity: string, table?: string) =>
   SetMetadata(AUDIT_KEY, { entity, table } satisfies AuditMeta);
 
-const AUDITABLE_TABLES = new Set(['branches', 'users', 'user_roles', 'tenants']);
+const AUDITABLE_TABLES = new Set([
+  'branches',
+  'users',
+  'user_roles',
+  'tenants',
+  'customers',
+  'service_locations',
+  'assets',
+]);
 const ACTION_BY_METHOD: Record<string, string> = {
   POST: 'create',
   PUT: 'update',
@@ -61,7 +69,7 @@ export class AuditInterceptor implements NestInterceptor {
 
     const user = req.user;
     const branchId = req.branchId ?? user.branchId;
-    const entityId = req.params.id ?? null;
+    const entityId = req.params.locationId ?? req.params.id ?? null;
     const readState = async (client: PoolClient, id: string | null): Promise<unknown> => {
       if (!id || !meta.table || !AUDITABLE_TABLES.has(meta.table)) return null;
       const { rows } = await client.query(`select * from ${meta.table} where id = $1`, [id]);

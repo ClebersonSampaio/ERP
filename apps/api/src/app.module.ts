@@ -4,12 +4,21 @@ import { AuditInterceptor } from './audit/audit.interceptor';
 import { AuthController } from './auth/auth.controller';
 import { AuthService } from './auth/auth.service';
 import { JwtAuthGuard, RolesGuard, TenantBranchGuard } from './auth/guards';
+import { AssetsController, PublicAssetsController } from './assets/assets.controller';
 import { BranchesController } from './branches/branches.controller';
+import { CustomersController } from './customers/customers.controller';
 import { DatabaseService } from './db/database.service';
 import { HealthController } from './health/health.controller';
 
 @Module({
-  controllers: [HealthController, AuthController, BranchesController],
+  controllers: [
+    HealthController,
+    AuthController,
+    BranchesController,
+    CustomersController,
+    AssetsController,
+    PublicAssetsController,
+  ],
   providers: [
     DatabaseService,
     AuthService,

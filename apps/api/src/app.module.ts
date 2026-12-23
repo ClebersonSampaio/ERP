@@ -10,6 +10,7 @@ import { CatalogItemsController, StockMovementsController } from './catalog/cata
 import { CustomersController } from './customers/customers.controller';
 import { DatabaseService } from './db/database.service';
 import { HealthController } from './health/health.controller';
+import { ServiceOrdersController } from './service-orders/service-orders.controller';
 
 @Module({
   controllers: [
@@ -21,6 +22,7 @@ import { HealthController } from './health/health.controller';
     PublicAssetsController,
     CatalogItemsController,
     StockMovementsController,
+    ServiceOrdersController,
   ],
   providers: [
     DatabaseService,

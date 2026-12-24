@@ -23,6 +23,7 @@ export default function Nav({ children }: { children: ReactNode }) {
   const [userLabel, setUserLabel] = useState<string | null>(null);
 
   useEffect(() => {
+    if (pathname === '/offline') return; // fallback sem internet: zero API
     const hasToken = Boolean(getAccessToken());
     setLoggedIn(hasToken);
     setRoles(getRoles());
@@ -40,7 +41,8 @@ export default function Nav({ children }: { children: ReactNode }) {
     }
   }, [pathname]);
 
-  if (pathname === '/login' || pathname.startsWith('/portal/')) return <>{children}</>;
+  if (pathname === '/login' || pathname === '/offline' || pathname.startsWith('/portal/'))
+    return <>{children}</>;
 
   async function handleLogout() {
     await logout();

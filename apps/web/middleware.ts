@@ -44,5 +44,9 @@ export function middleware(request: NextRequest): NextResponse {
 }
 
 export const config = {
-  matcher: ['/((?!api|portal|_next/static|_next/image|favicon.ico).*)'],
+  // Fora do guard: /api (proxy), /portal, assets do Next e os arquivos
+  // publicos do PWA (/offline, manifest, service worker e icones).
+  matcher: [
+    '/((?!api|portal|offline|manifest\\.webmanifest|sw\\.js|icons/|_next/static|_next/image|favicon.ico).*)',
+  ],
 };

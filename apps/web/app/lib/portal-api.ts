@@ -158,3 +158,39 @@ export async function portalLogout(): Promise<void> {
     clearPortalTokens();
   }
 }
+
+/**
+ * F11: baixa arquivo binário autenticado (recibo PDF) com a sessão do
+ * portal, com o mesmo refresh em 401 do portalFetch. Retorna o blob e o
+ * nome sugerido pelo Content-Disposition.
+ */
+export async function portalFetchBlob(
+  path: string,
+): Promise<{ blob: Blob; fileName: string }> {
+  let response = await rawFetch(path, {});
+  if (response.status === 401) {
+    if (await tryPortalRefresh()) {
+      response = await rawFetch(path, {});
+    }
+    if (response.status === 401) {
+      clearPortalTokens();
+      if (window.location.pathname !== '/portal/login') {
+        window.location.assign('/portal/login');
+      }
+    }
+  }
+  if (!response.ok) {
+    const data = (await response.json().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
+    const message =
+      typeof data?.message === 'string'
+        ? data.message
+        : `Erro ${response.status} ao chamar a API`;
+    throw new ApiError(response.status, message, data ?? {});
+  }
+  const disposition = response.headers.get('content-disposition') ?? '';
+  const match = /filename="([^"]+)"/.exec(disposition);
+  return { blob: await response.blob(), fileName: match?.[1] ?? 'recibo.pdf' };
+}

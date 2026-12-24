@@ -155,6 +155,8 @@ export interface ServiceOrder {
   technician_id: string | null;
   parent_service_order_id: string | null;
   status: ServiceOrderStatus;
+  /** F11: 'portal' = aberta pelo cliente logado; demais = 'internal'. */
+  source: 'internal' | 'portal';
   priority: ServiceOrderPriority;
   reported_issue: string | null;
   found_issue: string | null;
@@ -521,4 +523,53 @@ export interface PortalApproveResponse {
   approved_at: string;
   approval_channel: ApprovalChannel;
   total_cents: number;
+}
+
+/** F11: histórico por equipamento (GET /portal/me/assets/:id/history). */
+export interface PortalAssetHistory {
+  asset: PortalAsset;
+  asset_warranty_until: string | null;
+  active_service_warranty: {
+    service_order_id: string;
+    service_order_code: number;
+    warranty_until: string;
+  } | null;
+  maintenances: Array<
+    PortalServiceOrder & {
+      attachments_count: number;
+      items: Array<Omit<ServiceOrderItem, 'unit_cost_cents' | 'catalog_item_id'>>;
+    }
+  >;
+}
+
+/** F11: cobrança Pix (POST /portal/me/financial-entries/:id/pix). */
+export interface PortalPixCharge {
+  id: string;
+  financial_entry_id: string;
+  txid: string;
+  status: 'pending' | 'paid' | 'expired' | 'canceled';
+  amount_cents: number;
+  copy_paste: string;
+  qr_code_base64: string | null;
+  provider: string;
+  expires_at: string | null;
+  paid_at: string | null;
+  created_at: string;
+}
+
+/** F11: OS aberta pelo portal, com instruções de upload de fotos (presign). */
+export interface PortalCreatedServiceOrder extends PortalServiceOrderDetail {
+  photo_uploads: Array<{
+    attachment_id: string;
+    upload_url: string;
+    method: string;
+    headers: Record<string, string>;
+    expires_at: string;
+  }>;
+  warranty_alert: {
+    active: true;
+    parent_service_order_id: string;
+    parent_code: number;
+    warranty_until: string;
+  } | null;
 }

@@ -73,6 +73,10 @@ export const ROLE_PERMISSIONS: Record<Role, string[]> = {
     'portal:read',
     'portal:approve',
     'portal:financial:read',
+    'portal:service_orders:create',
+    'portal:history:read',
+    'portal:receipts:read',
+    'portal:pix:pay',
   ],
 };
 

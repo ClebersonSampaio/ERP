@@ -11,6 +11,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
   ServiceUnavailableException,
   UnauthorizedException,
   UseGuards,
@@ -22,10 +23,25 @@ import type { AuthUser, TokenPair } from '../auth/auth.types';
 import { CurrentUser, Public, Roles } from '../auth/decorators';
 import { clientIp, type HttpRequestLike } from '../common/client-ip';
 import { PortalAuthRateLimitGuard } from '../common/portal-auth-rate-limit.guard';
-import { asBody, assertUuid, optString, parsePagination } from '../common/validation';
+import {
+  asBody,
+  assertUuid,
+  optEnum,
+  optInt,
+  optString,
+  parsePagination,
+  reqString,
+} from '../common/validation';
 import { DatabaseService } from '../db/database.service';
+import { pixAdapterFromEnv } from '../pix/pix-adapter';
 import { parseOptionalSignature } from '../public-portal/public-portal.dto';
 import { presignS3Url, s3ConfigFromEnv } from '../service-orders/s3-presign';
+import {
+  buildReceiptPdf,
+  formatBRL,
+  receiptHash,
+  type ReceiptData,
+} from './receipt-pdf';
 
 /**
  * F10: area do cliente logada. Auth em /portal/auth/* (senha ou magic
@@ -113,6 +129,80 @@ function mapFinancial(row: Row): Row {
         ? null
         : Number(row.service_order_code),
   };
+}
+
+function mapPixCharge(row: Row): Row {
+  return {
+    id: row.id,
+    financial_entry_id: row.financial_entry_id,
+    txid: row.txid,
+    status: row.status,
+    amount_cents: Number(row.amount_cents),
+    copy_paste: row.copy_paste,
+    qr_code_base64: row.qr_code_base64,
+    provider: row.provider,
+    expires_at: row.expires_at,
+    paid_at: row.paid_at,
+    created_at: row.created_at,
+  };
+}
+
+interface PortalPhoto {
+  fileName: string;
+  contentType: string;
+  sizeBytes: number | null;
+  /** data URL inline (<= 262144 chars, limite da coluna) ou null = presign S3. */
+  dataUrl: string | null;
+}
+
+const PHOTO_CONTENT_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+/**
+ * Fotos da abertura (F11): inline em base64 pequeno (data URL gravada em
+ * inline_data, mesmo mecanismo da assinatura) ou, sem dataBase64, anexo
+ * pending + URL pre-assinada de upload (fluxo da F4). Max 6 fotos.
+ */
+function parsePhotos(body: Record<string, unknown>): PortalPhoto[] {
+  if (!('photos' in body) || body.photos === undefined) return [];
+  if (!Array.isArray(body.photos) || body.photos.length > 6) {
+    throw new BadRequestException('photos must be an array with at most 6 entries');
+  }
+  return body.photos.map((raw) => {
+    const photo = asBody(raw);
+    const fileName = reqString(photo, 'fileName', 255);
+    const contentType = reqString(photo, 'contentType', 120);
+    if (!PHOTO_CONTENT_TYPES.includes(contentType)) {
+      throw new BadRequestException(
+        `photo contentType must be one of: ${PHOTO_CONTENT_TYPES.join(', ')}`,
+      );
+    }
+    let dataUrl: string | null = null;
+    let sizeBytes =
+      optInt(photo, 'sizeBytes', 0, 100 * 1024 * 1024) ?? null;
+    if (photo.dataBase64 !== undefined && photo.dataBase64 !== null) {
+      if (typeof photo.dataBase64 !== 'string') {
+        throw new BadRequestException('photo dataBase64 must be a string');
+      }
+      const base64 = photo.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+        throw new BadRequestException('photo dataBase64 is not valid base64');
+      }
+      dataUrl = `data:${contentType};base64,${base64}`;
+      if (dataUrl.length > 262144) {
+        throw new BadRequestException(
+          'inline photo is too large (max ~190 KB); send it via presigned upload instead',
+        );
+      }
+      sizeBytes = Buffer.from(base64, 'base64').length;
+    }
+    return { fileName, contentType, sizeBytes, dataUrl };
+  });
+}
+
+interface ReceiptResponse {
+  status(code: number): ReceiptResponse;
+  set(headers: Record<string, string>): ReceiptResponse;
+  send(body: Buffer): void;
 }
 
 @Controller('portal')
@@ -408,10 +498,15 @@ export class CustomerPortalController {
         });
       }
       if (typeof rows[0].inline_data === 'string' && rows[0].inline_data) {
-        const encoded = Buffer.from(rows[0].inline_data, 'utf8').toString('base64');
+        // Foto do portal (F11) ja e data URL; assinatura (F8) e SVG cru.
+        const downloadUrl = rows[0].inline_data.startsWith('data:')
+          ? rows[0].inline_data
+          : `data:${rows[0].content_type as string};base64,${
+              Buffer.from(rows[0].inline_data, 'utf8').toString('base64')
+            }`;
         return {
           attachment: mapAttachment(rows[0]),
-          download_url: `data:${rows[0].content_type as string};base64,${encoded}`,
+          download_url: downloadUrl,
           expires_at: null,
         };
       }
@@ -572,6 +667,619 @@ export class CustomerPortalController {
       return rows.map(mapFinancial);
     });
   }
+
+  /**
+   * Confirma upload presign de foto da propria OS (fluxo da F4, escopo
+   * do cliente): pending -> uploaded. OS/anexo de outro cliente = 404.
+   */
+  @Post('me/service-orders/:id/attachments/:attachmentId/confirm')
+  @HttpCode(200)
+  @Roles('customer')
+  confirmAttachment(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Param('attachmentId') attachmentId: string,
+  ): Promise<Row> {
+    assertUuid(id);
+    assertUuid(attachmentId, 'attachmentId');
+    return this.withPortal(user, async (client, ctx) => {
+      await this.findOwnOrder(client, ctx, id);
+      const { rows } = await client.query<Row>(
+        `update service_order_attachments
+            set status = 'uploaded',
+                uploaded_at = coalesce(uploaded_at, now()),
+                uploaded_by = $3, updated_at = now()
+          where id = $1 and service_order_id = $2 returning *`,
+        [attachmentId, id, ctx.userId],
+      );
+      if (!rows[0]) throw new NotFoundException('attachment not found');
+      return mapAttachment(rows[0]);
+    });
+  }
+
+  // ---- F11: abertura de chamado, historico, recibo e Pix ---------------
+
+  /**
+   * Cliente abre chamado/OS p/ equipamento proprio: nasce 'aberta',
+   * source='portal' (cai no Kanban staff), code sequencial do tenant,
+   * vinculo de garantia se houver garantia ativa, fotos inline ou via
+   * presign (photo_uploads). Asset/local de outro cliente = 404.
+   * Prioridade 'urgente' e reservada a equipe (cliente: baixa/normal/alta).
+   */
+  @Post('me/service-orders')
+  @HttpCode(201)
+  @Roles('customer')
+  createServiceOrder(
+    @CurrentUser() user: AuthUser,
+    @Body() rawBody: unknown,
+  ): Promise<Row> {
+    const body = asBody(rawBody);
+    const assetId = assertUuid(reqString(body, 'assetId', 36), 'assetId');
+    const locationRaw = optString(body, 'serviceLocationId', 36) ?? null;
+    const serviceLocationId = locationRaw
+      ? assertUuid(locationRaw, 'serviceLocationId')
+      : null;
+    const reportedIssue = reqString(body, 'reportedIssue', 5000);
+    const priority =
+      optEnum(body, 'priority', ['baixa', 'normal', 'alta'] as const) ?? 'normal';
+    const photos = parsePhotos(body);
+    const needsPresign = photos.some((photo) => !photo.dataUrl);
+    const s3Config = needsPresign ? s3ConfigFromEnv() : null;
+    if (needsPresign && !s3Config) {
+      throw new ServiceUnavailableException({
+        message:
+          'S3 storage is not configured (S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY); send photos inline (dataBase64)',
+        code: 's3_not_configured',
+      });
+    }
+    return this.withPortal(user, async (client, ctx) => {
+      const { rows: assets } = await client.query<Row>(
+        `select id, status, service_location_id from assets
+          where id = $1 and customer_id = $2`,
+        [assetId, ctx.customerId],
+      );
+      if (!assets[0]) throw new NotFoundException('asset not found');
+      if (assets[0].status === 'inactive' || assets[0].status === 'retired') {
+        throw new ConflictException({
+          message: 'asset is inactive or retired',
+          code: 'asset_not_active',
+        });
+      }
+      const locationId =
+        serviceLocationId ?? (assets[0].service_location_id as string | null);
+      if (locationId) {
+        const { rows: locations } = await client.query<Row>(
+          `select id from service_locations
+            where id = $1 and customer_id = $2 and is_active`,
+          [locationId, ctx.customerId],
+        );
+        if (!locations[0]) throw new NotFoundException('service location not found');
+      }
+      const { rows: warranties } = await client.query<Row>(
+        `select id, code, warranty_until from service_orders
+          where asset_id = $1 and customer_id = $2
+            and status in ('concluida', 'entregue')
+            and warranty_until is not null and warranty_until >= now()
+          order by warranty_until desc, completed_at desc limit 1`,
+        [assetId, ctx.customerId],
+      );
+      const warranty = warranties[0] ?? null;
+
+      const { rows: sequence } = await client.query<{ last_code: string }>(
+        `insert into service_order_sequences (tenant_id, last_code) values ($1, 1)
+         on conflict (tenant_id) do update
+           set last_code = service_order_sequences.last_code + 1
+         returning last_code`,
+        [user.tenantId],
+      );
+      const { rows: created } = await client.query<Row>(
+        `insert into service_orders
+           (tenant_id, branch_id, code, customer_id, service_location_id,
+            asset_id, parent_service_order_id, status, source, priority,
+            reported_issue)
+         values ($1, $2, $3, $4, $5, $6, $7, 'aberta', 'portal', $8, $9)
+         returning id`,
+        [
+          user.tenantId,
+          user.branchId ?? null,
+          Number(sequence[0].last_code),
+          ctx.customerId,
+          locationId,
+          assetId,
+          warranty?.id ?? null,
+          priority,
+          reportedIssue,
+        ],
+      );
+      const orderId = created[0].id as string;
+
+      const attachments: Row[] = [];
+      const photoUploads: Row[] = [];
+      for (const photo of photos) {
+        const safeName = photo.fileName.replace(/[^\w.-]+/g, '_').slice(-120);
+        const storageKey = photo.dataUrl
+          ? `portal/${user.tenantId}/${orderId}/foto-${randomUUID()}-${safeName}`
+          : `tenants/${user.tenantId}/service-orders/${orderId}/before/${randomUUID()}-${safeName}`;
+        const { rows } = await client.query<Row>(
+          `insert into service_order_attachments
+             (tenant_id, service_order_id, kind, storage_key, file_name,
+              content_type, size_bytes, status, uploaded_by, uploaded_at,
+              inline_data)
+           values ($1, $2, 'before', $3, $4, $5, $6, $7, $8,
+                   case when $7 = 'uploaded' then now() else null end, $9)
+           returning *`,
+          [
+            user.tenantId,
+            orderId,
+            storageKey,
+            photo.fileName,
+            photo.contentType,
+            photo.sizeBytes,
+            photo.dataUrl ? 'uploaded' : 'pending',
+            ctx.userId,
+            photo.dataUrl,
+          ],
+        );
+        attachments.push(mapAttachment(rows[0]));
+        if (!photo.dataUrl && s3Config) {
+          const presigned = presignS3Url(s3Config, 'PUT', storageKey, photo.contentType);
+          photoUploads.push({
+            attachment_id: rows[0].id,
+            upload_url: presigned.url,
+            method: 'PUT',
+            headers: { 'content-type': photo.contentType },
+            expires_at: presigned.expiresAt,
+          });
+        }
+      }
+
+      const order = await this.findOwnOrder(client, ctx, orderId);
+      await client.query(
+        `insert into audit_logs
+           (tenant_id, branch_id, actor_user_id, entity, entity_id, action,
+            before_state, after_state)
+         values ($1, $2, $3, 'service_order', $4, 'create', null, $5)`,
+        [
+          user.tenantId,
+          user.branchId ?? null,
+          ctx.userId,
+          orderId,
+          JSON.stringify({
+            code: order.code,
+            status: 'aberta',
+            source: 'portal',
+            customer_id: ctx.customerId,
+            asset_id: assetId,
+            service_location_id: locationId,
+            priority,
+            reported_issue: reportedIssue,
+            parent_service_order_id: warranty?.id ?? null,
+            attachment_ids: attachments.map((attachment) => attachment.id),
+          }),
+        ],
+      );
+      return {
+        ...order,
+        attachments,
+        photo_uploads: photoUploads,
+        warranty_alert: warranty
+          ? {
+              active: true,
+              parent_service_order_id: warranty.id,
+              parent_code: Number(warranty.code),
+              warranty_until: warranty.warranty_until,
+            }
+          : null,
+      };
+    });
+  }
+
+  /**
+   * Historico do equipamento proprio: manutencoes (OS com itens, defeito
+   * encontrado e parecer/laudo), garantias (do equipamento e de cada
+   * servico) e garantia de servico ativa, se houver. Alheio = 404.
+   */
+  @Get('me/assets/:id/history')
+  @Roles('customer')
+  assetHistory(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+  ): Promise<Row> {
+    assertUuid(id);
+    return this.withPortal(user, async (client, ctx) => {
+      const { rows: assets } = await client.query<Row>(
+        `select a.id, a.customer_id, a.service_location_id, a.category, a.brand,
+                a.model, a.description, a.serial_number, a.status,
+                a.purchased_at, a.warranty_until, a.created_at, a.updated_at,
+                l.label as location_label
+           from assets a
+           left join service_locations l
+             on l.tenant_id = a.tenant_id and l.id = a.service_location_id
+          where a.id = $1 and a.customer_id = $2`,
+        [id, ctx.customerId],
+      );
+      if (!assets[0]) throw new NotFoundException('asset not found');
+      const { rows: orders } = await client.query<Row>(
+        `select so.*,
+                (select count(*) from service_order_attachments att
+                  where att.service_order_id = so.id
+                    and att.status = 'uploaded') as attachments_count
+           from service_orders so
+          where so.asset_id = $1 and so.customer_id = $2
+          order by so.opened_at desc, so.code desc
+          limit 100`,
+        [id, ctx.customerId],
+      );
+      const orderIds = orders.map((order) => order.id as string);
+      const itemsByOrder = new Map<string, Row[]>();
+      if (orderIds.length) {
+        const { rows: items } = await client.query<Row>(
+          `select * from service_order_items
+            where service_order_id = any($1::uuid[])
+            order by created_at, id`,
+          [orderIds],
+        );
+        for (const item of items) {
+          const key = item.service_order_id as string;
+          itemsByOrder.set(key, [...(itemsByOrder.get(key) ?? []), mapItem(item)]);
+        }
+      }
+      const maintenances: Row[] = orders.map((order) => ({
+        ...mapOrder(order),
+        attachments_count: Number(order.attachments_count),
+        items: itemsByOrder.get(order.id as string) ?? [],
+      }));
+      const active = maintenances.find(
+        (order) =>
+          (order.status === 'concluida' || order.status === 'entregue') &&
+          order.warranty_until != null &&
+          new Date(order.warranty_until as string).getTime() >= Date.now(),
+      );
+      return {
+        asset: assets[0],
+        asset_warranty_until: assets[0].warranty_until,
+        active_service_warranty: active
+          ? {
+              service_order_id: active.id,
+              service_order_code: active.code,
+              warranty_until: active.warranty_until,
+            }
+          : null,
+        maintenances,
+      };
+    });
+  }
+
+  /**
+   * Recibo em PDF (hash de autenticidade impresso + header x-receipt-hash).
+   * entryId resolve, nesta ordem: financial_entry proprio pago; senao OS
+   * propria concluida/entregue. ?type=financial_entry|service_order forca
+   * a interpretacao. Nao pago/nao concluida = 409; alheio/inexistente = 404.
+   */
+  @Get('me/receipts/:entryId')
+  @Roles('customer')
+  async receipt(
+    @CurrentUser() user: AuthUser,
+    @Param('entryId') entryId: string,
+    @Query() query: Record<string, string | undefined>,
+    @Res() res: ReceiptResponse,
+  ): Promise<void> {
+    assertUuid(entryId, 'entryId');
+    const type = query.type?.trim() || null;
+    if (type && type !== 'financial_entry' && type !== 'service_order') {
+      throw new BadRequestException('type must be financial_entry or service_order');
+    }
+    const data = await this.withPortal(user, async (client, ctx) => {
+      const { rows: tenants } = await client.query<Row>(
+        'select name from tenants where id = $1',
+        [user.tenantId],
+      );
+      const tenantName = (tenants[0]?.name as string) ?? 'Assistência';
+      const customerDocument =
+        typeof ctx.customer.document === 'string' ? ctx.customer.document : null;
+
+      if (type !== 'service_order') {
+        const { rows } = await client.query<Row>(
+          `select fe.*, so.code as service_order_code
+             from financial_entries fe
+             left join service_orders so
+               on so.tenant_id = fe.tenant_id and so.id = fe.service_order_id
+            where fe.id = $1 and fe.type = 'receivable'
+              and ${this.financialScope('$2', 'fe')}`,
+          [entryId, ctx.customerId],
+        );
+        if (rows[0]) {
+          const entry = rows[0];
+          if (entry.status !== 'paid') {
+            throw new ConflictException({
+              message: 'receipt is available only for paid entries',
+              code: 'receipt_not_available',
+            });
+          }
+          const lines: string[] = [];
+          if (entry.service_order_code !== null && entry.service_order_code !== undefined) {
+            lines.push(`Ordem de serviço: #${Number(entry.service_order_code)}`);
+          }
+          if (entry.due_date) lines.push(`Vencimento: ${String(entry.due_date).slice(0, 10)}`);
+          if (entry.category) lines.push(`Categoria: ${String(entry.category)}`);
+          return {
+            kind: 'financial_entry',
+            reference: `título ${entryId.slice(0, 8)}`,
+            tenantName,
+            customerName: String(ctx.customer.name),
+            customerDocument,
+            description: String(entry.description),
+            amountCents: Number(entry.paid_amount_cents),
+            settledAt: new Date(
+              (entry.paid_at as string) ?? (entry.updated_at as string),
+            ).toISOString(),
+            lines,
+          } satisfies ReceiptData;
+        }
+        if (type === 'financial_entry') {
+          throw new NotFoundException('receipt not found');
+        }
+      }
+
+      const { rows: orders } = await client.query<Row>(
+        `select so.*, a.brand as asset_brand, a.model as asset_model,
+                a.serial_number as asset_serial_number
+           from service_orders so
+           left join assets a on a.tenant_id = so.tenant_id and a.id = so.asset_id
+          where so.id = $1 and so.customer_id = $2`,
+        [entryId, ctx.customerId],
+      );
+      if (!orders[0]) throw new NotFoundException('receipt not found');
+      const order = orders[0];
+      if (order.status !== 'concluida' && order.status !== 'entregue') {
+        throw new ConflictException({
+          message: 'receipt is available only for completed service orders',
+          code: 'receipt_not_available',
+        });
+      }
+      const { rows: items } = await client.query<Row>(
+        `select description, quantity, line_total_cents from service_order_items
+          where service_order_id = $1 order by created_at, id limit 24`,
+        [entryId],
+      );
+      const lines = items.map(
+        (item) =>
+          `${String(item.description)} x ${Number(item.quantity)} - ${formatBRL(Number(item.line_total_cents))}`,
+      );
+      const equipment = [order.asset_brand, order.asset_model]
+        .filter(Boolean)
+        .join(' ');
+      if (equipment || order.asset_serial_number) {
+        lines.unshift(
+          `Equipamento: ${equipment}${order.asset_serial_number ? ` (série ${String(order.asset_serial_number)})` : ''}`,
+        );
+      }
+      if (order.warranty_until) {
+        lines.push(
+          `Garantia do serviço até: ${new Date(order.warranty_until as string).toISOString().slice(0, 10)}`,
+        );
+      }
+      return {
+        kind: 'service_order',
+        reference: `OS #${Number(order.code)}`,
+        tenantName,
+        customerName: String(ctx.customer.name),
+        customerDocument,
+        description:
+          (order.technical_report as string) ??
+          (order.found_issue as string) ??
+          (order.reported_issue as string) ??
+          'Serviço concluído',
+        amountCents: Number(order.total_cents),
+        settledAt: new Date(
+          (order.completed_at as string) ??
+            (order.delivered_at as string) ??
+            (order.updated_at as string),
+        ).toISOString(),
+        lines,
+      } satisfies ReceiptData;
+    });
+    const hash = receiptHash(data);
+    const pdf = buildReceiptPdf(data, hash);
+    res
+      .status(200)
+      .set({
+        'content-type': 'application/pdf',
+        'content-disposition': `attachment; filename="recibo-${entryId.slice(0, 8)}.pdf"`,
+        'content-length': String(pdf.length),
+        'x-receipt-hash': hash,
+      })
+      .send(pdf);
+  }
+
+  /**
+   * Cobranca Pix do saldo aberto de título proprio (pending/partial).
+   * Reaproveita cobranca pending vigente do mesmo valor (idempotente);
+   * expirada ou de valor divergente e encerrada e uma nova e gerada via
+   * adapter (env PIX_PROVIDER; sem config = 503 pix_not_configured).
+   * Titulo alheio = 404; pago/cancelado = 409.
+   */
+  @Post('me/financial-entries/:id/pix')
+  @HttpCode(200)
+  @Roles('customer')
+  async createPixCharge(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+  ): Promise<Row> {
+    assertUuid(id);
+    const loadEntry = async (client: PoolClient, ctx: PortalContext, lock: boolean) => {
+      const { rows } = await client.query<Row>(
+        `select fe.* from financial_entries fe
+          where fe.id = $1 and fe.type = 'receivable'
+            and ${this.financialScope('$2', 'fe')}${lock ? ' for update of fe' : ''}`,
+        [id, ctx.customerId],
+      );
+      if (!rows[0]) throw new NotFoundException('financial entry not found');
+      return rows[0];
+    };
+    const openBalance = (entry: Row): number => {
+      if (entry.status !== 'pending' && entry.status !== 'partial') {
+        throw new ConflictException({
+          message: 'financial entry is not open for payment',
+          code: 'financial_entry_not_open',
+        });
+      }
+      const balance = Number(entry.amount_cents) - Number(entry.paid_amount_cents);
+      if (balance <= 0) {
+        throw new ConflictException({
+          message: 'financial entry has no open balance',
+          code: 'financial_entry_not_open',
+        });
+      }
+      return balance;
+    };
+    const pendingCharge = async (
+      client: PoolClient,
+      customerId: string,
+    ): Promise<Row | null> => {
+      const { rows } = await client.query<Row>(
+        `select * from pix_charges
+          where financial_entry_id = $1 and customer_id = $2 and status = 'pending'
+          order by created_at desc limit 1`,
+        [id, customerId],
+      );
+      return rows[0] ?? null;
+    };
+
+    // 1) Valida titulo/saldo e reaproveita cobranca vigente, se houver.
+    const first = await this.withPortal(user, async (client, ctx) => {
+      const entry = await loadEntry(client, ctx, false);
+      const balance = openBalance(entry);
+      const { rows } = await client.query<Row>(
+        `select * from pix_charges
+          where financial_entry_id = $1 and customer_id = $2 and status = 'pending'
+          order by created_at desc limit 1`,
+        [id, ctx.customerId],
+      );
+      const existing = rows[0] ?? null;
+      const reusable =
+        existing &&
+        Number(existing.amount_cents) === balance &&
+        (!existing.expires_at ||
+          new Date(existing.expires_at as string).getTime() > Date.now());
+      return {
+        entry,
+        balance,
+        customerName: String(ctx.customer.name),
+        reusable: reusable ? existing : null,
+      };
+    });
+    if (first.reusable) return mapPixCharge(first.reusable);
+
+    // 2) Gera no adapter fora de transacao (gateway HTTP nao segura lock).
+    const adapter = pixAdapterFromEnv();
+    const generated = await adapter.createCharge({
+      amountCents: first.balance,
+      description: String(first.entry.description),
+      customerName: first.customerName,
+    });
+
+    // 3) Persiste com lock e revalidacao; corrida = reaproveita a vencedora.
+    try {
+      return await this.withPortal(user, async (client, ctx) => {
+        const entry = await loadEntry(client, ctx, true);
+        const balance = openBalance(entry);
+        if (balance !== first.balance) {
+          throw new ConflictException({
+            message: 'open balance changed; generate a new Pix charge',
+            code: 'pix_balance_changed',
+          });
+        }
+        const { rows: pendings } = await client.query<Row>(
+          `select * from pix_charges
+            where financial_entry_id = $1 and status = 'pending'
+            order by created_at desc limit 1 for update`,
+          [id],
+        );
+        const pending = pendings[0] ?? null;
+        if (
+          pending &&
+          Number(pending.amount_cents) === balance &&
+          (!pending.expires_at ||
+            new Date(pending.expires_at as string).getTime() > Date.now())
+        ) {
+          return mapPixCharge(pending);
+        }
+        if (pending) {
+          await client.query(
+            `update pix_charges set status = $2, updated_at = now() where id = $1`,
+            [
+              pending.id,
+              pending.expires_at &&
+              new Date(pending.expires_at as string).getTime() <= Date.now()
+                ? 'expired'
+                : 'canceled',
+            ],
+          );
+        }
+        const { rows } = await client.query<Row>(
+          `insert into pix_charges
+             (tenant_id, customer_id, financial_entry_id, txid, provider,
+              provider_charge_id, amount_cents, copy_paste, qr_code_base64,
+              expires_at, created_by)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           returning *`,
+          [
+            user.tenantId,
+            ctx.customerId,
+            id,
+            generated.txid,
+            generated.provider,
+            generated.providerChargeId,
+            balance,
+            generated.copyPaste,
+            generated.qrCodeBase64,
+            generated.expiresAt,
+            ctx.userId,
+          ],
+        );
+        await client.query(
+          `insert into audit_logs
+             (tenant_id, branch_id, actor_user_id, entity, entity_id, action,
+              before_state, after_state)
+           values ($1, $2, $3, 'pix_charge', $4, 'create', null, $5)`,
+          [
+            user.tenantId,
+            entry.branch_id ?? null,
+            ctx.userId,
+            rows[0].id,
+            JSON.stringify({
+              financial_entry_id: id,
+              txid: generated.txid,
+              provider: generated.provider,
+              amount_cents: balance,
+              customer_id: ctx.customerId,
+            }),
+          ],
+        );
+        return mapPixCharge(rows[0]);
+      });
+    } catch (error) {
+      const pgError = error as { code?: string; constraint?: string };
+      if (
+        pgError?.code === '23505' &&
+        pgError?.constraint === 'pix_charges_one_pending_idx'
+      ) {
+        const winner = await this.withPortal(user, (client, ctx) =>
+          pendingCharge(client, ctx.customerId),
+        );
+        if (winner) return mapPixCharge(winner);
+      }
+      if (pgError?.code === '23505' && pgError?.constraint === 'pix_charges_txid_unique') {
+        throw new ConflictException({
+          message: 'pix txid already exists; try again',
+          code: 'pix_txid_conflict',
+        });
+      }
+      throw error;
+    }
+  }
+
 
   /** Escopo financeiro: customer_id direto ou via venda/OS do cliente. */
   private financialScope(param: string, alias?: string): string {

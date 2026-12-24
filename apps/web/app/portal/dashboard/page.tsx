@@ -1,11 +1,11 @@
 'use client';
 
 /**
- * F10: painel do cliente logado. Consome /portal/me/* (sessao separada,
- * lib/portal-api.ts): equipamentos, locais, OS/historico com detalhe
- * (itens, laudo, checklist, fotos antes/depois via download-url),
- * orcamentos aguardando aprovacao (aceite + assinatura opcional) e
- * faturas (titulos a receber). Sem token -> /portal/login.
+ * F10+F11: painel do cliente logado. Consome /portal/me/* (sessão separada,
+ * lib/portal-api.ts): abrir chamado/OS com fotos, linha do tempo da OS,
+ * histórico por equipamento, orçamentos (aceite + assinatura), financeiro
+ * com Pagar com Pix (modal QR + copia e cola) e recibo PDF.
+ * Sem token -> /portal/login.
  */
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -27,13 +27,17 @@ import {
 import {
   getPortalAccessToken,
   portalFetch,
+  portalFetchBlob,
   portalLogout,
 } from '../../lib/portal-api';
 import type {
   DownloadUrlResponse,
   PortalAsset,
+  PortalAssetHistory,
+  PortalCreatedServiceOrder,
   PortalDashboard,
   PortalFinancialEntry,
+  PortalPixCharge,
   PortalServiceOrder,
   PortalServiceOrderDetail,
   ServiceLocation,
@@ -83,6 +87,74 @@ function checklistItems(checklist: unknown): Array<{ label: string; done: boolea
   });
 }
 
+type PortalTab = 'painel' | 'historico' | 'financeiro';
+
+/** Linha do tempo a partir dos carimbos que a OS expoe ao cliente. */
+function timelineEvents(
+  order: PortalServiceOrder,
+): Array<{ label: string; at: string | null; current?: boolean }> {
+  const events: Array<{ label: string; at: string | null; current?: boolean }> = [
+    {
+      label: order.source === 'portal' ? 'Chamado aberto pelo portal' : 'OS aberta',
+      at: order.opened_at,
+    },
+  ];
+  if (order.approved_at) {
+    events.push({ label: 'Orçamento aprovado', at: order.approved_at });
+  }
+  if (order.completed_at) events.push({ label: 'Serviço concluído', at: order.completed_at });
+  if (order.delivered_at) events.push({ label: 'Equipamento entregue', at: order.delivered_at });
+  if (order.cancelled_at) events.push({ label: 'OS cancelada', at: order.cancelled_at });
+  if (!order.delivered_at && !order.cancelled_at) {
+    events.push({ label: `Status atual: ${STATUS_LABELS[order.status]}`, at: null, current: true });
+  }
+  if (order.warranty_until) {
+    events.push({ label: 'Garantia do serviço até', at: order.warranty_until });
+  }
+  return events;
+}
+
+/**
+ * Foto do chamado: reduz p/ JPEG <= ~170 KB e manda inline (dataBase64),
+ * sem depender de S3. Arquivo ja pequeno vai como esta.
+ */
+async function photoToInline(
+  file: File,
+): Promise<{ fileName: string; contentType: string; dataBase64: string }> {
+  const readAsBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+      reader.onerror = () => reject(new Error('Não foi possível ler a foto.'));
+      reader.readAsDataURL(blob);
+    });
+  if (file.size <= 170_000 && ['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    return { fileName: file.name, contentType: file.type, dataBase64: await readAsBase64(file) };
+  }
+  const bitmap = await createImageBitmap(file);
+  let scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Não foi possível processar a foto.');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.82 - attempt * 0.15),
+    );
+    if (blob && blob.size <= 170_000) {
+      return {
+        fileName: file.name.replace(/\.[^.]+$/, '') + '.jpg',
+        contentType: 'image/jpeg',
+        dataBase64: await readAsBase64(blob),
+      };
+    }
+    scale *= 0.7;
+  }
+  throw new Error(`Foto ${file.name} grande demais; tente uma imagem menor.`);
+}
+
 export default function PortalDashboardPage() {
   const router = useRouter();
   const [data, setData] = useState<PanelData | null>(null);
@@ -97,6 +169,21 @@ export default function PortalDashboardPage() {
   const [hasSignature, setHasSignature] = useState(false);
   const [approving, setApproving] = useState(false);
   const strokesRef = useRef<number[][][]>([]);
+  // F11: abas, abertura de chamado, historico, Pix e recibo.
+  const [tab, setTab] = useState<PortalTab>('painel');
+  const [showCreate, setShowCreate] = useState(false);
+  const [createAssetId, setCreateAssetId] = useState('');
+  const [createLocationId, setCreateLocationId] = useState('');
+  const [createPriority, setCreatePriority] = useState<'baixa' | 'normal' | 'alta'>('normal');
+  const [createIssue, setCreateIssue] = useState('');
+  const [createPhotos, setCreatePhotos] = useState<File[]>([]);
+  const [creating, setCreating] = useState(false);
+  const [historyAssetId, setHistoryAssetId] = useState('');
+  const [history, setHistory] = useState<PortalAssetHistory | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [pix, setPix] = useState<{ invoice: PortalFinancialEntry; charge: PortalPixCharge } | null>(null);
+  const [pixLoadingId, setPixLoadingId] = useState<string | null>(null);
+  const [pixCopied, setPixCopied] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -202,6 +289,121 @@ export default function PortalDashboardPage() {
     }
   }
 
+  async function submitCreate() {
+    if (!data) return;
+    setError(null);
+    setNotice(null);
+    const assetId = createAssetId || data.assets[0]?.id;
+    if (!assetId) {
+      setError('Nenhum equipamento cadastrado para abrir chamado.');
+      return;
+    }
+    if (!createIssue.trim()) {
+      setError('Descreva o defeito/problema do chamado.');
+      return;
+    }
+    if (createPhotos.length > 6) {
+      setError('Envie no máximo 6 fotos.');
+      return;
+    }
+    setCreating(true);
+    try {
+      const photos = await Promise.all(createPhotos.map(photoToInline));
+      const created = await portalFetch<PortalCreatedServiceOrder>(
+        '/portal/me/service-orders',
+        {
+          method: 'POST',
+          body: {
+            assetId,
+            ...(createLocationId ? { serviceLocationId: createLocationId } : {}),
+            reportedIssue: createIssue.trim(),
+            priority: createPriority,
+            photos,
+          },
+        },
+      );
+      setShowCreate(false);
+      setCreateIssue('');
+      setCreatePhotos([]);
+      setNotice(
+        `Chamado aberto: OS #${created.code}. Acompanhe o andamento abaixo.` +
+          (created.warranty_alert
+            ? ` Equipamento em garantia da OS #${created.warranty_alert.parent_code}.`
+            : ''),
+      );
+      await load();
+      await openDetail(created);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function openHistory(assetId: string) {
+    setTab('historico');
+    setHistoryAssetId(assetId);
+    setError(null);
+    setHistoryLoading(true);
+    try {
+      setHistory(
+        await portalFetch<PortalAssetHistory>(`/portal/me/assets/${assetId}/history`),
+      );
+    } catch (err) {
+      setHistory(null);
+      setError(errorMessage(err));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  async function payWithPix(invoice: PortalFinancialEntry) {
+    setError(null);
+    setNotice(null);
+    setPixCopied(false);
+    setPixLoadingId(invoice.id);
+    try {
+      const charge = await portalFetch<PortalPixCharge>(
+        `/portal/me/financial-entries/${invoice.id}/pix`,
+        { method: 'POST' },
+      );
+      setPix({ invoice, charge });
+    } catch (err) {
+      setError(
+        err instanceof ApiError && err.code === 'pix_not_configured'
+          ? 'Pagamento via Pix ainda não está configurado. Fale com a assistência.'
+          : errorMessage(err),
+      );
+    } finally {
+      setPixLoadingId(null);
+    }
+  }
+
+  async function copyPixCode() {
+    if (!pix) return;
+    try {
+      await navigator.clipboard.writeText(pix.charge.copy_paste);
+      setPixCopied(true);
+    } catch {
+      setError('Não foi possível copiar; selecione o código e copie manualmente.');
+    }
+  }
+
+  async function downloadReceipt(entryId: string) {
+    setError(null);
+    try {
+      const { blob, fileName } = await portalFetchBlob(`/portal/me/receipts/${entryId}`);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
   async function handleLogout() {
     await portalLogout();
     router.replace('/portal/login');
@@ -248,13 +450,135 @@ export default function PortalDashboardPage() {
             {formatDocument(dashboard.customer.document, dashboard.customer.document_type)}
           </p>
         </div>
-        <button type="button" className={btnSecondaryCls} onClick={() => void handleLogout()}>
-          Sair
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className={btnCls}
+            onClick={() => {
+              setTab('painel');
+              setShowCreate((current) => !current);
+            }}
+          >
+            Abrir Chamado / OS
+          </button>
+          <button type="button" className={btnSecondaryCls} onClick={() => void handleLogout()}>
+            Sair
+          </button>
+        </div>
       </header>
 
       <ErrorBox message={error} />
       <NoticeBox message={notice} />
+      <nav className="flex flex-wrap gap-2" aria-label="Área do cliente">
+        {(
+          [
+            ['painel', 'Painel'],
+            ['historico', 'Histórico por equipamento'],
+            ['financeiro', 'Financeiro'],
+          ] as Array<[PortalTab, string]>
+        ).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            className={tab === value ? btnCls : btnSecondaryCls}
+            onClick={() => {
+              setTab(value);
+              if (value === 'historico' && !history && assets[0]) {
+                void openHistory(historyAssetId || assets[0].id);
+              }
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      {showCreate && (
+        <Section
+          title="Abrir Chamado / OS"
+          actions={
+            <button type="button" className={btnSecondaryCls} onClick={() => setShowCreate(false)}>
+              Fechar
+            </button>
+          }
+        >
+          <div className="space-y-3 text-sm">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Equipamento">
+                <select
+                  className={inputCls}
+                  value={createAssetId || assets[0]?.id || ''}
+                  onChange={(e) => setCreateAssetId(e.target.value)}
+                >
+                  {assets.map((asset) => (
+                    <option key={asset.id} value={asset.id}>
+                      {[asset.brand, asset.model].filter(Boolean).join(' ') || asset.category || 'Equipamento'}
+                      {' · '}série {asset.serial_number}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Local de atendimento">
+                <select
+                  className={inputCls}
+                  value={createLocationId}
+                  onChange={(e) => setCreateLocationId(e.target.value)}
+                >
+                  <option value="">Local do equipamento</option>
+                  {locations.map((location) => (
+                    <option key={location.id} value={location.id}>
+                      {location.label || formatAddress(location)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Prioridade">
+                <select
+                  className={inputCls}
+                  value={createPriority}
+                  onChange={(e) => setCreatePriority(e.target.value as 'baixa' | 'normal' | 'alta')}
+                >
+                  <option value="baixa">Baixa</option>
+                  <option value="normal">Normal</option>
+                  <option value="alta">Alta</option>
+                </select>
+              </Field>
+              <Field label="Fotos (até 6, opcional)">
+                <input
+                  className={inputCls}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  multiple
+                  onChange={(e) => setCreatePhotos([...(e.target.files ?? [])].slice(0, 6))}
+                />
+              </Field>
+            </div>
+            <Field label="Descreva o defeito/problema">
+              <textarea
+                className={inputCls}
+                rows={4}
+                value={createIssue}
+                onChange={(e) => setCreateIssue(e.target.value)}
+                placeholder="Ex.: ar-condicionado não gela e faz barulho"
+              />
+            </Field>
+            <button
+              type="button"
+              className={btnCls}
+              disabled={creating || assets.length === 0}
+              onClick={() => void submitCreate()}
+            >
+              {creating ? 'Abrindo chamado…' : 'Abrir Chamado / OS'}
+            </button>
+            {assets.length === 0 && (
+              <p className="text-zinc-500">
+                Nenhum equipamento cadastrado; peça à assistência para cadastrar.
+              </p>
+            )}
+          </div>
+        </Section>
+      )}
+
 
       <div className="grid gap-3 sm:grid-cols-4">
         {[
@@ -350,6 +674,34 @@ export default function PortalDashboardPage() {
                   <span className="text-zinc-500">Aprovada por: </span>
                   {detail.approved_by_name} em {formatDateTime(detail.approved_at)}
                 </p>
+              )}
+            </div>
+
+            <div>
+              <h3 className="mb-2 font-medium">Acompanhamento</h3>
+              <ol className="space-y-2 border-l-2 border-zinc-200 pl-4">
+                {timelineEvents(detail).map((event, index) => (
+                  <li key={index} className="relative">
+                    <span
+                      className={`absolute -left-[21px] top-1 h-2.5 w-2.5 rounded-full ${
+                        event.current ? 'bg-amber-500' : 'bg-emerald-600'
+                      }`}
+                    />
+                    <p className={event.current ? 'font-medium' : ''}>{event.label}</p>
+                    {event.at && (
+                      <p className="text-xs text-zinc-500">{formatDateTime(event.at)}</p>
+                    )}
+                  </li>
+                ))}
+              </ol>
+              {(detail.status === 'concluida' || detail.status === 'entregue') && (
+                <button
+                  type="button"
+                  className={`${btnSecondaryCls} mt-3`}
+                  onClick={() => void downloadReceipt(detail.id)}
+                >
+                  Baixar recibo PDF
+                </button>
               )}
             </div>
 
@@ -480,23 +832,34 @@ export default function PortalDashboardPage() {
         </Section>
       )}
 
+      {tab === 'painel' && (
+        <>
       <Section title="Equipamentos">
         {assets.length === 0 ? (
           <Empty text="Nenhum equipamento cadastrado." />
         ) : (
           <ul className="divide-y divide-zinc-100 text-sm">
             {assets.map((asset) => (
-              <li key={asset.id} className="py-3">
-                <p className="font-medium">
-                  {[asset.brand, asset.model].filter(Boolean).join(' ') || asset.category || 'Equipamento'}
-                  {' · '}série {asset.serial_number}
-                </p>
-                <p className="text-zinc-500">
-                  {asset.location_label ? `${asset.location_label} · ` : ''}
-                  {asset.warranty_until
-                    ? `garantia até ${formatDate(asset.warranty_until)}`
-                    : 'sem garantia informada'}
-                </p>
+              <li key={asset.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+                <div>
+                  <p className="font-medium">
+                    {[asset.brand, asset.model].filter(Boolean).join(' ') || asset.category || 'Equipamento'}
+                    {' · '}série {asset.serial_number}
+                  </p>
+                  <p className="text-zinc-500">
+                    {asset.location_label ? `${asset.location_label} · ` : ''}
+                    {asset.warranty_until
+                      ? `garantia até ${formatDate(asset.warranty_until)}`
+                      : 'sem garantia informada'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className={btnSecondaryCls}
+                  onClick={() => void openHistory(asset.id)}
+                >
+                  Histórico
+                </button>
               </li>
             ))}
           </ul>
@@ -542,6 +905,11 @@ export default function PortalDashboardPage() {
                   <p className="font-medium">
                     OS #{order.code} · {STATUS_LABELS[order.status]} ·{' '}
                     {formatBRL(order.total_cents)}
+                    {order.source === 'portal' && (
+                      <span className="ml-2 rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-600">
+                        aberto pelo portal
+                      </span>
+                    )}
                   </p>
                   <p className="text-zinc-500">
                     {[order.asset_brand, order.asset_model].filter(Boolean).join(' ')}
@@ -566,6 +934,117 @@ export default function PortalDashboardPage() {
         )}
       </Section>
 
+        </>
+      )}
+
+      {tab === 'historico' && (
+        <Section title="Histórico por equipamento">
+          <div className="space-y-4 text-sm">
+            <Field label="Equipamento">
+              <select
+                className={inputCls}
+                value={historyAssetId || assets[0]?.id || ''}
+                onChange={(e) => void openHistory(e.target.value)}
+              >
+                {assets.map((asset) => (
+                  <option key={asset.id} value={asset.id}>
+                    {[asset.brand, asset.model].filter(Boolean).join(' ') || asset.category || 'Equipamento'}
+                    {' · '}série {asset.serial_number}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            {historyLoading && <Loading text="Carregando histórico…" />}
+            {!historyLoading && assets.length === 0 && (
+              <Empty text="Nenhum equipamento cadastrado." />
+            )}
+            {!historyLoading && history && (
+              <>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <p>
+                    <span className="text-zinc-500">Garantia do equipamento: </span>
+                    {history.asset_warranty_until
+                      ? formatDate(history.asset_warranty_until)
+                      : 'sem garantia informada'}
+                  </p>
+                  <p>
+                    <span className="text-zinc-500">Garantia de serviço ativa: </span>
+                    {history.active_service_warranty
+                      ? `OS #${history.active_service_warranty.service_order_code} até ${formatDate(history.active_service_warranty.warranty_until)}`
+                      : 'nenhuma'}
+                  </p>
+                </div>
+                {history.maintenances.length === 0 ? (
+                  <Empty text="Nenhuma manutenção registrada para este equipamento." />
+                ) : (
+                  <ul className="divide-y divide-zinc-100">
+                    {history.maintenances.map((order) => (
+                      <li key={order.id} className="space-y-1 py-3">
+                        <p className="font-medium">
+                          OS #{order.code} · {STATUS_LABELS[order.status]} ·{' '}
+                          {formatBRL(order.total_cents)}
+                          {order.source === 'portal' ? ' · aberto pelo portal' : ''}
+                        </p>
+                        <p className="text-zinc-500">
+                          aberta em {formatDate(order.opened_at)}
+                          {order.completed_at
+                            ? ` · concluída em ${formatDate(order.completed_at)}`
+                            : ''}
+                          {order.warranty_until
+                            ? ` · garantia até ${formatDate(order.warranty_until)}`
+                            : ''}
+                          {order.attachments_count
+                            ? ` · ${order.attachments_count} foto(s)/anexo(s)`
+                            : ''}
+                        </p>
+                        {order.reported_issue && (
+                          <p>
+                            <span className="text-zinc-500">Defeito relatado: </span>
+                            {order.reported_issue}
+                          </p>
+                        )}
+                        {order.found_issue && (
+                          <p>
+                            <span className="text-zinc-500">Defeito encontrado: </span>
+                            {order.found_issue}
+                          </p>
+                        )}
+                        {order.technical_report && (
+                          <p>
+                            <span className="text-zinc-500">Parecer técnico: </span>
+                            {order.technical_report}
+                          </p>
+                        )}
+                        {order.items.length > 0 && (
+                          <p className="text-zinc-600">
+                            {order.items
+                              .map(
+                                (item) =>
+                                  `${item.description} (${formatBRL(item.line_total_cents)})`,
+                              )
+                              .join(' · ')}
+                          </p>
+                        )}
+                        {(order.status === 'concluida' || order.status === 'entregue') && (
+                          <button
+                            type="button"
+                            className={btnSecondaryCls}
+                            onClick={() => void downloadReceipt(order.id)}
+                          >
+                            Baixar recibo PDF
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+          </div>
+        </Section>
+      )}
+
+      {tab === 'financeiro' && (
       <Section title="Faturas">
         {invoices.length === 0 ? (
           <Empty text="Nenhuma fatura." />
@@ -591,12 +1070,31 @@ export default function PortalDashboardPage() {
                       {invoice.paid_at ? ` · paga em ${formatDate(invoice.paid_at)}` : ''}
                     </p>
                   </div>
-                  <div className="text-right">
+                  <div className="space-y-2 text-right">
                     <p className="font-medium">{formatBRL(invoice.amount_cents)}</p>
                     {invoice.open_amount_cents > 0 && (
                       <p className="text-zinc-500">
                         aberto {formatBRL(invoice.open_amount_cents)}
                       </p>
+                    )}
+                    {(invoice.status === 'pending' || invoice.status === 'partial') && (
+                      <button
+                        type="button"
+                        className={btnCls}
+                        disabled={pixLoadingId === invoice.id}
+                        onClick={() => void payWithPix(invoice)}
+                      >
+                        {pixLoadingId === invoice.id ? 'Gerando Pix…' : 'Pagar com Pix'}
+                      </button>
+                    )}
+                    {invoice.status === 'paid' && (
+                      <button
+                        type="button"
+                        className={btnSecondaryCls}
+                        onClick={() => void downloadReceipt(invoice.id)}
+                      >
+                        Recibo PDF
+                      </button>
                     )}
                   </div>
                 </li>
@@ -605,6 +1103,59 @@ export default function PortalDashboardPage() {
           </>
         )}
       </Section>
+      )}
+
+      {pix && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pagar com Pix"
+        >
+          <div className="w-full max-w-sm space-y-3 rounded-lg bg-white p-5 text-sm shadow-xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold">Pagar com Pix</h2>
+                <p className="text-zinc-500">{pix.invoice.description}</p>
+              </div>
+              <button type="button" className={btnSecondaryCls} onClick={() => setPix(null)}>
+                Fechar
+              </button>
+            </div>
+            <p className="text-lg font-semibold">{formatBRL(pix.charge.amount_cents)}</p>
+            {pix.charge.qr_code_base64 && (
+              // QR gerado pela API (base64), sem otimizador de imagem.
+              <img
+                src={`data:image/png;base64,${pix.charge.qr_code_base64}`}
+                alt="QR Code Pix"
+                className="mx-auto h-56 w-56"
+              />
+            )}
+            <Field label="Pix Copia e Cola">
+              <textarea className={inputCls} rows={3} readOnly value={pix.charge.copy_paste} />
+            </Field>
+            <button type="button" className={`${btnCls} w-full`} onClick={() => void copyPixCode()}>
+              {pixCopied ? 'Código copiado' : 'Copiar código Pix'}
+            </button>
+            <p className="text-xs text-zinc-500">
+              {pix.charge.expires_at
+                ? `Válido até ${formatDateTime(pix.charge.expires_at)}. `
+                : ''}
+              Após o pagamento, a baixa é automática; atualize a página em alguns instantes.
+            </p>
+            <button
+              type="button"
+              className={`${btnSecondaryCls} w-full`}
+              onClick={() => {
+                setPix(null);
+                void load();
+              }}
+            >
+              Já paguei, atualizar
+            </button>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

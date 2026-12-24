@@ -34,7 +34,8 @@ export class DatabaseService implements OnModuleDestroy {
         `select set_config('app.tenant_id', $1, true),
                 set_config('app.branch_id', $2, true),
                 set_config('app.user_id', $3, true),
-                set_config('app.customer_id', $4, true)`,
+                set_config('app.customer_id', $4, true),
+                set_config('app.pix_txid', '', true)`,
         [ctx.tenantId, ctx.branchId ?? '', ctx.userId ?? '', ctx.customerId ?? ''],
       );
       const result = await fn(client);
@@ -64,8 +65,39 @@ export class DatabaseService implements OnModuleDestroy {
                 set_config('app.branch_id', '', true),
                 set_config('app.user_id', '', true),
                 set_config('app.customer_id', '', true),
+                set_config('app.pix_txid', '', true),
                 set_config('app.qr_token', $1, true)`,
         [qrToken],
+      );
+      const result = await fn(client);
+      await client.query('commit');
+      return result;
+    } catch (error) {
+      await client.query('rollback').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Webhook Pix (F11): transacao sem sessao/tenant, so com app.pix_txid.
+   * So pode ser chamado DEPOIS de validar a assinatura do gateway; as
+   * policies da migration 0008 expoem apenas a cobranca daquele txid,
+   * o titulo dela e o insert de auditoria no tenant dela.
+   */
+  async withPixTxid<T>(txid: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query(
+        `select set_config('app.tenant_id', '', true),
+                set_config('app.branch_id', '', true),
+                set_config('app.user_id', '', true),
+                set_config('app.customer_id', '', true),
+                set_config('app.qr_token', '', true),
+                set_config('app.pix_txid', $1, true)`,
+        [txid],
       );
       const result = await fn(client);
       await client.query('commit');

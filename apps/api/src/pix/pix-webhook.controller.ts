@@ -13,6 +13,10 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Public } from '../auth/decorators';
 import { asBody } from '../common/validation';
 import { DatabaseService } from '../db/database.service';
+import {
+  integrationOf,
+  resolveAsaasWebhookToken,
+} from '../settings/tenant-settings';
 
 /**
  * F11: POST /webhooks/pix -- baixa automatica do titulo.
@@ -31,9 +35,14 @@ import { DatabaseService } from '../db/database.service';
  *   expondo apenas aquela cobranca/titulo. Lock nas duas linhas.
  *
  * Asaas (PIX_PROVIDER=asaas, header asaas-access-token presente, ou corpo
- * {event, payment} com ASAAS_WEBHOOK_TOKEN configurado): valida o header
- * contra ASAAS_WEBHOOK_TOKEN (timing-safe; invalido/ausente = 401, sem
- * token configurado = 503). PAYMENT_RECEIVED/PAYMENT_CONFIRMED baixam
+ * {event, payment}): valida o header (timing-safe; invalido/ausente =
+ * 401, sem token configurado = 503) contra o token efetivo -- F12:
+ * primeiro o ASAAS_WEBHOOK_TOKEN do tenant dono da cobranca
+ * (payment.id = txid -> tenant_settings, policy da migration 0010;
+ * a leitura pre-auth expoe so o ciphertext p/ este processo e nada
+ * e devolvido), fallback ASAAS_WEBHOOK_TOKEN do .env. Evento sem
+ * payment.id de cobranca existente so valida pelo token do .env.
+ * PAYMENT_RECEIVED/PAYMENT_CONFIRMED baixam
  * pelo txid = payment.id (idempotente: replay = already_paid, sem nova
  * baixa/audit); demais eventos = 200 ignorado. txid sem pix_charge
  * correspondente NAO baixa (externalReference sozinho nao vincula: sem
@@ -183,7 +192,6 @@ export class PixWebhookController {
   private isAsaasWebhook(rawBody: unknown, asaasAccessToken?: string): boolean {
     if (process.env.PIX_PROVIDER?.trim().toLowerCase() === 'asaas') return true;
     if (asaasAccessToken !== undefined) return true;
-    if (!process.env.ASAAS_WEBHOOK_TOKEN?.trim()) return false;
     const body =
       rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
         ? (rawBody as Row)
@@ -196,14 +204,45 @@ export class PixWebhookController {
     );
   }
 
+  /**
+   * F12: token efetivo do webhook -- tenant da cobranca (txid) primeiro,
+   * fallback .env. A consulta roda com app.pix_txid: a policy da 0010
+   * so expoe a linha daquele tenant; sem cobranca, so o .env valida.
+   */
+  private async asaasWebhookToken(txid: string): Promise<string | null> {
+    if (/^[A-Za-z0-9_-]{1,64}$/.test(txid)) {
+      const row = await this.db.withPixTxid(txid, async (client) => {
+        const { rows } = await client.query<Row>(
+          `select integration_settings from tenant_settings
+            where tenant_id = (select tenant_id from pix_charges where txid = $1)`,
+          [txid],
+        );
+        return rows[0] ?? null;
+      });
+      if (row) return resolveAsaasWebhookToken(integrationOf(row));
+    }
+    return process.env.ASAAS_WEBHOOK_TOKEN?.trim() || null;
+  }
+
   private async asaasWebhook(
     rawBody: unknown,
     asaasAccessToken?: string,
   ): Promise<Row> {
-    const token = process.env.ASAAS_WEBHOOK_TOKEN?.trim();
+    const body = asBody(rawBody);
+    const event = typeof body.event === 'string' ? body.event.trim() : '';
+    if (!event) {
+      throw new BadRequestException('event is required');
+    }
+    const payment =
+      body.payment && typeof body.payment === 'object' && !Array.isArray(body.payment)
+        ? (body.payment as Row)
+        : null;
+    const txid = typeof payment?.id === 'string' ? payment.id.trim() : '';
+    const token = await this.asaasWebhookToken(txid);
     if (!token) {
       throw new ServiceUnavailableException({
-        message: 'webhook Asaas nao configurado (ASAAS_WEBHOOK_TOKEN)',
+        message:
+          'webhook Asaas nao configurado (token do tenant em Configuracoes > Integracoes ou ASAAS_WEBHOOK_TOKEN)',
         code: 'pix_webhook_not_configured',
       });
     }
@@ -213,19 +252,9 @@ export class PixWebhookController {
         code: 'invalid_webhook_token',
       });
     }
-    const body = asBody(rawBody);
-    const event = typeof body.event === 'string' ? body.event.trim() : '';
-    if (!event) {
-      throw new BadRequestException('event is required');
-    }
     if (!ASAAS_PAID_EVENTS.has(event)) {
       return { received: true, ignored: true, event };
     }
-    const payment =
-      body.payment && typeof body.payment === 'object' && !Array.isArray(body.payment)
-        ? (body.payment as Row)
-        : null;
-    const txid = typeof payment?.id === 'string' ? payment.id.trim() : '';
     if (!payment || !/^[A-Za-z0-9_-]{1,64}$/.test(txid)) {
       throw new BadRequestException('payment.id is required (max 64)');
     }

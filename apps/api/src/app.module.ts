@@ -15,6 +15,7 @@ import { HealthController } from './health/health.controller';
 import { CashRegistersController, SalesController } from './pos/pos.controller';
 import { PixWebhookController } from './pix/pix-webhook.controller';
 import { PublicAssetsController } from './public-portal/public-portal.controller';
+import { SettingsController } from './settings/settings.controller';
 import { ServiceOrdersController } from './service-orders/service-orders.controller';
 import { UsersController } from './users/users.controller';
 
@@ -35,6 +36,7 @@ import { UsersController } from './users/users.controller';
     UsersController,
     CustomerPortalController,
     PixWebhookController,
+    SettingsController,
   ],
   providers: [
     DatabaseService,

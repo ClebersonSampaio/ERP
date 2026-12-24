@@ -33,7 +33,12 @@ import {
   reqString,
 } from '../common/validation';
 import { DatabaseService } from '../db/database.service';
-import { pixAdapterFromEnv } from '../pix/pix-adapter';
+import { pixAdapterForTenant } from '../pix/pix-adapter';
+import {
+  checklistOf,
+  integrationOf,
+  loadTenantSettings,
+} from '../settings/tenant-settings';
 import { parseOptionalSignature } from '../public-portal/public-portal.dto';
 import { presignS3Url, s3ConfigFromEnv } from '../service-orders/s3-presign';
 import {
@@ -772,12 +777,14 @@ export class CustomerPortalController {
          returning last_code`,
         [user.tenantId],
       );
+      // F12: defaults do tenant (garantia/checklist) na abertura.
+      const settings = await loadTenantSettings(client);
       const { rows: created } = await client.query<Row>(
         `insert into service_orders
            (tenant_id, branch_id, code, customer_id, service_location_id,
             asset_id, parent_service_order_id, status, source, priority,
-            reported_issue)
-         values ($1, $2, $3, $4, $5, $6, $7, 'aberta', 'portal', $8, $9)
+            reported_issue, checklist, warranty_days)
+         values ($1, $2, $3, $4, $5, $6, $7, 'aberta', 'portal', $8, $9, $10, $11)
          returning id`,
         [
           user.tenantId,
@@ -789,6 +796,8 @@ export class CustomerPortalController {
           warranty?.id ?? null,
           priority,
           reportedIssue,
+          JSON.stringify(checklistOf(settings)),
+          Number(settings?.default_warranty_days ?? 90),
         ],
       );
       const orderId = created[0].id as string;
@@ -974,7 +983,14 @@ export class CustomerPortalController {
         'select name from tenants where id = $1',
         [user.tenantId],
       );
-      const tenantName = (tenants[0]?.name as string) ?? 'Assistência';
+      // F12: empresa/rodapé das configuracoes do tenant no recibo.
+      const settings = await loadTenantSettings(client);
+      const tenantName =
+        (settings?.company_name as string | null) ??
+        (tenants[0]?.name as string) ??
+        'Assistência';
+      const receiptFooter = (settings?.receipt_footer as string | null) ?? null;
+      const footerLines = receiptFooter ? [receiptFooter] : [];
       const customerDocument =
         typeof ctx.customer.document === 'string' ? ctx.customer.document : null;
 
@@ -1013,7 +1029,7 @@ export class CustomerPortalController {
             settledAt: new Date(
               (entry.paid_at as string) ?? (entry.updated_at as string),
             ).toISOString(),
-            lines,
+            lines: [...lines, ...footerLines],
           } satisfies ReceiptData;
         }
         if (type === 'financial_entry') {
@@ -1076,7 +1092,7 @@ export class CustomerPortalController {
             (order.delivered_at as string) ??
             (order.updated_at as string),
         ).toISOString(),
-        lines,
+        lines: [...lines, ...footerLines],
       } satisfies ReceiptData;
     });
     const hash = receiptHash(data);
@@ -1162,9 +1178,11 @@ export class CustomerPortalController {
         Number(existing.amount_cents) === balance &&
         (!existing.expires_at ||
           new Date(existing.expires_at as string).getTime() > Date.now());
+      const settings = await loadTenantSettings(client);
       return {
         entry,
         balance,
+        integration: integrationOf(settings),
         customerName: String(ctx.customer.name),
         customerId: ctx.customerId,
         customerDocument: (ctx.customer.document as string) ?? null,
@@ -1180,7 +1198,8 @@ export class CustomerPortalController {
     if (first.reusable) return mapPixCharge(first.reusable);
 
     // 2) Gera no adapter fora de transacao (gateway HTTP nao segura lock).
-    const adapter = pixAdapterFromEnv();
+    // F12: credenciais Asaas do tenant primeiro, fallback .env.
+    const adapter = pixAdapterForTenant(first.integration);
     const generated = await adapter.createCharge({
       amountCents: first.balance,
       description: String(first.entry.description),

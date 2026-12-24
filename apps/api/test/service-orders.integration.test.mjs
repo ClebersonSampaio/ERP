@@ -45,7 +45,7 @@ before(async () => {
        on tenants, branches, users, user_roles, refresh_tokens,
           customers, service_locations, assets, catalog_items,
           service_order_sequences, service_orders, service_order_items,
-          service_order_attachments to erp_app`,
+          service_order_attachments, tenant_settings to erp_app`,
   );
   await admin.query('grant select, insert on audit_logs, stock_movements to erp_app');
 

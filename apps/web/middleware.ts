@@ -31,7 +31,10 @@ export function middleware(request: NextRequest): NextResponse {
     if (pathname !== '/') login.searchParams.set('next', pathname);
     return NextResponse.redirect(login);
   }
-  if (pathname.startsWith('/users') && !roles.includes('admin')) {
+  if (
+    (pathname.startsWith('/users') || pathname.startsWith('/settings')) &&
+    !roles.includes('admin')
+  ) {
     return NextResponse.redirect(new URL('/kanban', request.url));
   }
   if (pathname.startsWith('/pdv') && !roles.some((role) => POS_ROLES.includes(role))) {

@@ -32,6 +32,7 @@ import {
 } from '../common/validation';
 import { clientIp, type HttpRequestLike } from '../common/client-ip';
 import { DatabaseService } from '../db/database.service';
+import { checklistOf, loadTenantSettings } from '../settings/tenant-settings';
 import { presignS3Url, s3ConfigFromEnv } from './s3-presign';
 import {
   calculateTotals,
@@ -567,7 +568,7 @@ export class ServiceOrdersController {
   @Audit('service_order', 'service_orders')
   create(@CurrentUser() user: AuthUser, @Body() rawBody: unknown): Promise<Row> {
     const dto = parseCreateServiceOrder(asBody(rawBody));
-    if (dto.commissionRateBps > 0) assertCommissionRole(user);
+    if ((dto.commissionRateBps ?? 0) > 0) assertCommissionRole(user);
     if (user.branchId && dto.branchId && dto.branchId !== user.branchId) {
       throw new ForbiddenException('branch mismatch');
     }
@@ -613,6 +614,21 @@ export class ServiceOrdersController {
         null;
       await ensureParent(client, parentId, finalCustomerId, assetId);
 
+      // F12: defaults do tenant quando o campo nao veio na abertura.
+      const settings = await loadTenantSettings(client);
+      const checklist = dto.checklist ?? checklistOf(settings);
+      const warrantyDays =
+        dto.warrantyDays ?? Number(settings?.default_warranty_days ?? 90);
+      const commissionRateBps =
+        dto.commissionRateBps ?? Number(settings?.default_commission_bps ?? 0);
+      const operational = (settings?.operational_settings ?? {}) as Row;
+      const serviceOrdersSettings = (operational.service_orders ?? {}) as Row;
+      const priority =
+        dto.priority ??
+        (typeof serviceOrdersSettings.default_priority === 'string'
+          ? serviceOrdersSettings.default_priority
+          : 'normal');
+
       // Code sequencial por tenant, atomico sob concorrencia.
       const { rows: sequence } = await client.query<{ last_code: string }>(
         `insert into service_order_sequences (tenant_id, last_code) values ($1, 1)
@@ -639,18 +655,18 @@ export class ServiceOrdersController {
           assetId,
           dto.technicianId,
           parentId,
-          dto.priority,
+          priority,
           dto.reportedIssue,
           dto.foundIssue,
           dto.technicalReport,
-          JSON.stringify(dto.checklist),
-          dto.warrantyDays,
-          dto.commissionRateBps,
+          JSON.stringify(checklist),
+          warrantyDays,
+          commissionRateBps,
         ],
       );
       const orderId = rows[0].id as string;
       await insertItems(client, user.tenantId, orderId, dto.items);
-      await recalcTotals(client, orderId, dto.commissionRateBps);
+      await recalcTotals(client, orderId, commissionRateBps);
       const detail = await orderDetail(client, orderId);
       return { ...detail, warranty_alert: warrantyAlert };
     });

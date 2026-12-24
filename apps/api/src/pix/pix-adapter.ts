@@ -1,9 +1,15 @@
 import {
+  BadGatewayException,
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import QRCode from 'qrcode';
+import {
+  resolveAsaasCredentials,
+  type AsaasCredentials,
+  type IntegrationSettings,
+} from '../settings/tenant-settings';
 
 /**
  * F11: adapter de gateway Pix desacoplado. A API so conhece esta
@@ -19,6 +25,9 @@ import QRCode from 'qrcode';
  *   trazer qr_code_base64, txid, provider_charge_id, expires_at. E a
  *   costura p/ um PSP/gateway proprio; mTLS/OAuth de PSP especifico fica
  *   atras desse servico, fora desta API.
+ * - F12: credenciais Asaas do tenant_settings (admin, cifradas) tem
+ *   prioridade sobre o .env (pixAdapterForTenant); enabled=false nas
+ *   configuracoes desativa o Asaas do tenant mesmo com env presente.
  * - PIX_PROVIDER=asaas (+ ASAAS_BASE_URL, ASAAS_API_KEY): AsaasPixAdapter
  *   (cliente por CPF/CNPJ, cobranca PIX com externalReference = titulo,
  *   txid = payment.id "pay_..."); confirmacao via POST /webhooks/pix com
@@ -475,4 +484,101 @@ export function pixAdapterFromEnv(
     return new AsaasPixAdapter(baseUrl, apiKey);
   }
   throw notConfigured('defina PIX_PROVIDER=static, PIX_PROVIDER=http ou PIX_PROVIDER=asaas');
+}
+
+/**
+ * F12: adapter efetivo do tenant. Credenciais Asaas gravadas pelo
+ * admin em tenant_settings (cifradas) vem primeiro; sem elas, vale o
+ * comportamento anterior por env (PIX_PROVIDER). enabled=false
+ * desativa o Asaas do tenant: com PIX_PROVIDER=asaas no env vira 503
+ * claro; com outro provider no env, ele continua valendo.
+ */
+export function pixAdapterForTenant(
+  integration: IntegrationSettings,
+  env: NodeJS.ProcessEnv = process.env,
+): PixGatewayAdapter {
+  const asaas =
+    integration.asaas && typeof integration.asaas === 'object'
+      ? integration.asaas
+      : {};
+  if (asaas.enabled === false) {
+    if (env.PIX_PROVIDER?.trim().toLowerCase() === 'asaas') {
+      throw notConfigured(
+        'integracao Asaas desativada nas configuracoes do tenant (Configuracoes > Integracoes)',
+      );
+    }
+    return pixAdapterFromEnv(env);
+  }
+  // Decifra se houver segredo do tenant (503 claro se a chave de
+  // criptografia nao confere); null = nada configurado.
+  const credentials = resolveAsaasCredentials(integration, env);
+  if (credentials?.source === 'tenant') {
+    return new AsaasPixAdapter(credentials.baseUrl, credentials.apiKey);
+  }
+  if (asaas.enabled === true) {
+    if (credentials) return new AsaasPixAdapter(credentials.baseUrl, credentials.apiKey);
+    throw notConfigured(
+      'integracao Asaas ativada sem credenciais: informe a API key em Configuracoes > Integracoes ou ASAAS_BASE_URL/ASAAS_API_KEY no .env',
+    );
+  }
+  return pixAdapterFromEnv(env);
+}
+
+export interface AsaasConnectionTest {
+  ok: true;
+  environment: string;
+  base_url: string;
+  source: string;
+  account: { id: string | null; name: string | null; email: string | null };
+}
+
+/**
+ * F12: POST /settings/test-asaas -- chamada real e leve ao Asaas
+ * (GET /myAccount) com as credenciais efetivas. Falha = 502 claro
+ * com o status, sem vazar corpo da resposta nem a API key; nunca
+ * finge sucesso.
+ */
+export async function testAsaasConnection(
+  credentials: Omit<AsaasCredentials, 'source'> & { source: string },
+  fetchFn: typeof fetch = fetch,
+): Promise<AsaasConnectionTest> {
+  let response: Response;
+  try {
+    response = await fetchFn(`${credentials.baseUrl}/myAccount`, {
+      headers: {
+        accept: 'application/json',
+        'user-agent': 'ERP/1.0',
+        access_token: credentials.apiKey,
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    throw new BadGatewayException({
+      message: 'Asaas inacessivel (rede/timeout) ao testar a conexao',
+      code: 'asaas_connection_failed',
+    });
+  }
+  if (!response.ok) {
+    throw new BadGatewayException({
+      message: `Asaas respondeu ${response.status} ao testar a conexao (verifique ambiente e API key)`,
+      code: 'asaas_connection_failed',
+      asaas_status: response.status,
+    });
+  }
+  const data = (await response.json().catch(() => null)) as JsonRow | null;
+  if (!data || typeof data !== 'object') {
+    throw new BadGatewayException({
+      message: 'Asaas retornou resposta invalida ao testar a conexao',
+      code: 'asaas_connection_failed',
+    });
+  }
+  const text = (value: unknown): string | null =>
+    typeof value === 'string' && value ? value : null;
+  return {
+    ok: true,
+    environment: credentials.environment,
+    base_url: credentials.baseUrl,
+    source: credentials.source,
+    account: { id: text(data.id), name: text(data.name), email: text(data.email) },
+  };
 }

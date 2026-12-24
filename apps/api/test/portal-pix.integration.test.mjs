@@ -86,7 +86,7 @@ before(async () => {
           service_order_sequences, service_orders, service_order_items,
           service_order_attachments, cash_registers, sale_sequences,
           sales, sale_items, sale_payments, financial_entries,
-          portal_magic_links, pix_charges to erp_app`,
+          portal_magic_links, pix_charges, tenant_settings to erp_app`,
   );
   await admin.query(
     'grant select, insert on audit_logs, stock_movements, cash_movements to erp_app',

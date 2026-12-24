@@ -6,12 +6,13 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { ensureRolesCookie, fetchMe, getAccessToken, getRoles, logout } from '../lib/api';
 import type { Role } from '../lib/types';
 
-/** Menu filtrado por RBAC (mesma matriz da API): PDV sem technician, /users so admin. */
+/** Menu filtrado por RBAC (mesma matriz da API): PDV sem technician, /users e /settings so admin. */
 const LINKS: Array<{ href: string; label: string; roles: Role[] }> = [
   { href: '/kanban', label: 'Kanban', roles: ['admin', 'manager', 'attendant', 'technician'] },
   { href: '/service-orders/new', label: 'Nova OS', roles: ['admin', 'manager', 'attendant', 'technician'] },
   { href: '/pdv', label: 'PDV', roles: ['admin', 'manager', 'attendant'] },
   { href: '/users', label: 'Usuários', roles: ['admin'] },
+  { href: '/settings', label: 'Configurações', roles: ['admin'] },
 ];
 
 export default function Nav({ children }: { children: ReactNode }) {

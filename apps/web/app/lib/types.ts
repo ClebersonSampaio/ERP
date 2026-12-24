@@ -573,3 +573,63 @@ export interface PortalCreatedServiceOrder extends PortalServiceOrderDetail {
     warranty_until: string;
   } | null;
 }
+
+/** F12: GET/PATCH /settings (admin; segredos so mascarados). */
+export interface TenantSettings {
+  tenant_id: string;
+  company_name: string | null;
+  legal_name: string | null;
+  document: string | null;
+  email: string | null;
+  phone: string | null;
+  address: string | null;
+  logo_url: string | null;
+  receipt_footer: string | null;
+  default_warranty_days: number;
+  default_commission_bps: number;
+  default_checklist: Array<{ label: string; done: boolean }>;
+  integrations: {
+    asaas: {
+      enabled: boolean | null;
+      environment: 'sandbox' | 'production';
+      base_url: string | null;
+      effective_base_url: string;
+      api_key_configured: boolean;
+      api_key_masked: string | null;
+      webhook_token_configured: boolean;
+      webhook_token_masked: string | null;
+      env_api_key_configured: boolean;
+      env_webhook_token_configured: boolean;
+      effective_source: 'tenant' | 'env' | null;
+      webhook_path: string;
+    };
+  };
+  operational: {
+    service_orders: {
+      default_priority: string;
+      require_signature: boolean;
+      allow_portal_opening: boolean;
+    };
+    pos: {
+      default_payment_method: string;
+      allow_discount: boolean;
+      max_discount_bps: number;
+      require_cash_register: boolean;
+    };
+    security: {
+      password_min_length: number;
+      audit_retention_days: number;
+    };
+  };
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** F12: POST /settings/test-asaas. */
+export interface AsaasConnectionTest {
+  ok: boolean;
+  environment: string;
+  base_url: string;
+  source: string;
+  account: { id: string | null; name: string | null; email: string | null };
+}

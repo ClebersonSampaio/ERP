@@ -39,7 +39,7 @@ const MANAGER_PERMISSIONS = [
 ];
 
 export const ROLE_PERMISSIONS: Record<Role, string[]> = {
-  admin: ['users:manage', ...MANAGER_PERMISSIONS],
+  admin: ['users:manage', 'settings:manage', ...MANAGER_PERMISSIONS],
   manager: MANAGER_PERMISSIONS,
   attendant: [
     'branches:read',

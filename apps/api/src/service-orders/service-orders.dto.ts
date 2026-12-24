@@ -41,13 +41,14 @@ export interface CreateServiceOrderDto {
   technicianId: string | null;
   branchId: string | null;
   parentServiceOrderId: string | null;
-  priority: ServiceOrderPriority;
+  priority: ServiceOrderPriority | undefined;
   reportedIssue: string | null;
   foundIssue: string | null;
   technicalReport: string | null;
+  /** Ausentes = defaults do tenant (F12 tenant_settings) na abertura. */
   checklist: unknown;
-  warrantyDays: number;
-  commissionRateBps: number;
+  warrantyDays: number | undefined;
+  commissionRateBps: number | undefined;
   items: ServiceOrderItemDto[];
 }
 
@@ -155,14 +156,16 @@ export function parseCreateServiceOrder(body: JsonBody): CreateServiceOrderDto {
     technicianId: optUuid(body, 'technicianId') ?? null,
     branchId: optUuid(body, 'branchId') ?? null,
     parentServiceOrderId: optUuid(body, 'parentServiceOrderId') ?? null,
-    priority: optEnum(body, 'priority', SERVICE_ORDER_PRIORITIES) ?? 'normal',
+    priority: optEnum(body, 'priority', SERVICE_ORDER_PRIORITIES),
     reportedIssue: optString(body, 'reportedIssue', 5000) ?? null,
     foundIssue: optString(body, 'foundIssue', 5000) ?? null,
     technicalReport: optString(body, 'technicalReport', 10000) ?? null,
-    checklist: parseChecklist(body) ?? [],
-    warrantyDays: nonNull(optInt(body, 'warrantyDays', 0, 3650), 'warrantyDays') ?? 90,
-    commissionRateBps:
-      nonNull(optInt(body, 'commissionRateBps', 0, 10000), 'commissionRateBps') ?? 0,
+    checklist: parseChecklist(body),
+    warrantyDays: nonNull(optInt(body, 'warrantyDays', 0, 3650), 'warrantyDays'),
+    commissionRateBps: nonNull(
+      optInt(body, 'commissionRateBps', 0, 10000),
+      'commissionRateBps',
+    ),
     items: parseItems(body) ?? [],
   };
 }

@@ -1166,6 +1166,14 @@ export class CustomerPortalController {
         entry,
         balance,
         customerName: String(ctx.customer.name),
+        customerId: ctx.customerId,
+        customerDocument: (ctx.customer.document as string) ?? null,
+        customerEmail: (ctx.customer.email as string) ?? null,
+        customerPhone:
+          (ctx.customer.mobile as string) ??
+          (ctx.customer.whatsapp as string) ??
+          (ctx.customer.phone as string) ??
+          null,
         reusable: reusable ? existing : null,
       };
     });
@@ -1177,6 +1185,12 @@ export class CustomerPortalController {
       amountCents: first.balance,
       description: String(first.entry.description),
       customerName: first.customerName,
+      financialEntryId: id,
+      customerId: first.customerId,
+      customerDocument: first.customerDocument,
+      customerEmail: first.customerEmail,
+      customerPhone: first.customerPhone,
+      dueDate: (first.entry.due_date as string | Date | null) ?? null,
     });
 
     // 3) Persiste com lock e revalidacao; corrida = reaproveita a vencedora.
@@ -1189,6 +1203,42 @@ export class CustomerPortalController {
             message: 'open balance changed; generate a new Pix charge',
             code: 'pix_balance_changed',
           });
+        }
+        // Adapter pode reaproveitar cobranca do gateway (Asaas: payment
+        // PENDING do titulo) e devolver txid ja gravado aqui (ex.: charge
+        // local expirada): renova/reativa essa linha em vez de inserir
+        // outra com o mesmo txid (unique global).
+        const { rows: sameTxid } = await client.query<Row>(
+          'select * from pix_charges where txid = $1 for update',
+          [generated.txid],
+        );
+        const existingTxid = sameTxid[0] ?? null;
+        if (
+          existingTxid &&
+          existingTxid.financial_entry_id === id &&
+          existingTxid.customer_id === ctx.customerId &&
+          existingTxid.status !== 'paid' &&
+          Number(existingTxid.amount_cents) === balance
+        ) {
+          await client.query(
+            `update pix_charges set status = 'canceled', updated_at = now()
+              where financial_entry_id = $1 and status = 'pending' and id <> $2`,
+            [id, existingTxid.id],
+          );
+          const { rows: renewed } = await client.query<Row>(
+            `update pix_charges
+                set status = 'pending', provider = $2, copy_paste = $3,
+                    qr_code_base64 = $4, expires_at = $5, updated_at = now()
+              where id = $1 returning *`,
+            [
+              existingTxid.id,
+              generated.provider,
+              generated.copyPaste,
+              generated.qrCodeBase64,
+              generated.expiresAt,
+            ],
+          );
+          return mapPixCharge(renewed[0]);
         }
         const { rows: pendings } = await client.query<Row>(
           `select * from pix_charges

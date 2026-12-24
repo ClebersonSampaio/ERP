@@ -29,14 +29,27 @@ import { DatabaseService } from '../db/database.service';
  *   cobranca NAO baixa (amount_mismatch, audit uma vez por valor).
  * - Sem sessao: a transacao roda so com app.pix_txid (migration 0008),
  *   expondo apenas aquela cobranca/titulo. Lock nas duas linhas.
+ *
+ * Asaas (PIX_PROVIDER=asaas, header asaas-access-token presente, ou corpo
+ * {event, payment} com ASAAS_WEBHOOK_TOKEN configurado): valida o header
+ * contra ASAAS_WEBHOOK_TOKEN (timing-safe; invalido/ausente = 401, sem
+ * token configurado = 503). PAYMENT_RECEIVED/PAYMENT_CONFIRMED baixam
+ * pelo txid = payment.id (idempotente: replay = already_paid, sem nova
+ * baixa/audit); demais eventos = 200 ignorado. txid sem pix_charge
+ * correspondente NAO baixa (externalReference sozinho nao vincula: sem
+ * charge nao ha tenant/valor conferiveis sob RLS) = 200 not_found.
  */
 
 type Row = Record<string, unknown>;
 
 interface PixEvent {
   txid: string;
-  amountCents: number;
+  /** null = valor nao informado; usa o valor da cobranca. */
+  amountCents: number | null;
   paid: boolean;
+  paidAt?: Date | null;
+  provider?: string;
+  event?: string;
 }
 
 const PAID_STATUSES = new Set([
@@ -73,8 +86,8 @@ function parseEvents(rawBody: unknown): PixEvent[] {
     }
     const record = item as Row;
     const txid = typeof record.txid === 'string' ? record.txid.trim() : '';
-    if (!/^[A-Za-z0-9]{1,64}$/.test(txid)) {
-      throw new BadRequestException('txid is required (alphanumeric, max 64)');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(txid)) {
+      throw new BadRequestException('txid is required (max 64)');
     }
     const amountCents = parseAmountCents(record);
     if (amountCents === null || amountCents < 0) {
@@ -98,6 +111,29 @@ function verifySignature(
   return timingSafeEqual(expected, Buffer.from(given, 'hex'));
 }
 
+
+function timingSafeStringEqual(given: string | undefined, expected: string): boolean {
+  if (!given) return false;
+  const a = Buffer.from(given.trim(), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** paymentDate/confirmedDate Asaas: data ou datetime; data pura = meio-dia -03. */
+function parseAsaasPaidAt(payment: Row): Date | null {
+  for (const value of [payment.paymentDate, payment.confirmedDate]) {
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const text = value.trim();
+    const parsed = /^\d{4}-\d{2}-\d{2}$/.test(text)
+      ? new Date(`${text}T12:00:00-03:00`)
+      : new Date(text);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+  return null;
+}
+
+const ASAAS_PAID_EVENTS = new Set(['PAYMENT_RECEIVED', 'PAYMENT_CONFIRMED']);
+
 interface WebhookRequest {
   rawBody?: Buffer;
 }
@@ -114,7 +150,11 @@ export class PixWebhookController {
     @Req() req: WebhookRequest,
     @Headers('x-pix-signature') pixSignature?: string,
     @Headers('x-webhook-signature') webhookSignature?: string,
+    @Headers('asaas-access-token') asaasAccessToken?: string,
   ): Promise<Row> {
+    if (this.isAsaasWebhook(rawBody, asaasAccessToken)) {
+      return this.asaasWebhook(rawBody, asaasAccessToken);
+    }
     const secret = process.env.PIX_WEBHOOK_SECRET?.trim();
     if (!secret) {
       throw new ServiceUnavailableException({
@@ -139,6 +179,72 @@ export class PixWebhookController {
     return { received: true, processed };
   }
 
+
+  private isAsaasWebhook(rawBody: unknown, asaasAccessToken?: string): boolean {
+    if (process.env.PIX_PROVIDER?.trim().toLowerCase() === 'asaas') return true;
+    if (asaasAccessToken !== undefined) return true;
+    if (!process.env.ASAAS_WEBHOOK_TOKEN?.trim()) return false;
+    const body =
+      rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+        ? (rawBody as Row)
+        : null;
+    return Boolean(
+      body &&
+        typeof body.event === 'string' &&
+        body.payment &&
+        typeof body.payment === 'object',
+    );
+  }
+
+  private async asaasWebhook(
+    rawBody: unknown,
+    asaasAccessToken?: string,
+  ): Promise<Row> {
+    const token = process.env.ASAAS_WEBHOOK_TOKEN?.trim();
+    if (!token) {
+      throw new ServiceUnavailableException({
+        message: 'webhook Asaas nao configurado (ASAAS_WEBHOOK_TOKEN)',
+        code: 'pix_webhook_not_configured',
+      });
+    }
+    if (!timingSafeStringEqual(asaasAccessToken, token)) {
+      throw new UnauthorizedException({
+        message: 'invalid asaas webhook token',
+        code: 'invalid_webhook_token',
+      });
+    }
+    const body = asBody(rawBody);
+    const event = typeof body.event === 'string' ? body.event.trim() : '';
+    if (!event) {
+      throw new BadRequestException('event is required');
+    }
+    if (!ASAAS_PAID_EVENTS.has(event)) {
+      return { received: true, ignored: true, event };
+    }
+    const payment =
+      body.payment && typeof body.payment === 'object' && !Array.isArray(body.payment)
+        ? (body.payment as Row)
+        : null;
+    const txid = typeof payment?.id === 'string' ? payment.id.trim() : '';
+    if (!payment || !/^[A-Za-z0-9_-]{1,64}$/.test(txid)) {
+      throw new BadRequestException('payment.id is required (max 64)');
+    }
+    const value = payment.value;
+    const amountCents =
+      typeof value === 'number' && Number.isFinite(value) && value >= 0
+        ? Math.round(value * 100)
+        : null;
+    const result = await this.applyEvent({
+      txid,
+      amountCents,
+      paid: true,
+      paidAt: parseAsaasPaidAt(payment),
+      provider: 'asaas',
+      event,
+    });
+    return { received: true, processed: [{ txid, result }] };
+  }
+
   private applyEvent(event: PixEvent): Promise<string> {
     if (!event.paid) return Promise.resolve('ignored');
     return this.db.withPixTxid(event.txid, async (client) => {
@@ -158,6 +264,7 @@ export class PixWebhookController {
       if (!entry) return 'not_found';
 
       const chargeAmount = Number(charge.amount_cents);
+      const receivedAmount = event.amountCents ?? chargeAmount;
       const amount = Number(entry.amount_cents);
       const paidAmount = Number(entry.paid_amount_cents);
       const balance = amount - paidAmount;
@@ -184,14 +291,14 @@ export class PixWebhookController {
 
       // Valor divergente (ou titulo ja baixado/cancelado por outro canal
       // com saldo menor que a cobranca): nao baixa; registra uma vez.
-      if (event.amountCents !== chargeAmount || balance < event.amountCents
+      if (receivedAmount !== chargeAmount || balance < receivedAmount
           || entry.status === 'canceled') {
-        if (Number(charge.webhook_mismatch_amount_cents ?? -1) !== event.amountCents) {
+        if (Number(charge.webhook_mismatch_amount_cents ?? -1) !== receivedAmount) {
           await client.query(
             `update pix_charges
                 set webhook_mismatch_amount_cents = $2, updated_at = now()
               where id = $1`,
-            [charge.id, event.amountCents],
+            [charge.id, receivedAmount],
           );
           await audit({
             status: entry.status,
@@ -201,7 +308,7 @@ export class PixWebhookController {
               txid: event.txid,
               result: 'amount_mismatch',
               charge_amount_cents: chargeAmount,
-              received_amount_cents: event.amountCents,
+              received_amount_cents: receivedAmount,
               entry_balance_cents: balance,
             },
           });
@@ -209,29 +316,37 @@ export class PixWebhookController {
         return 'amount_mismatch';
       }
 
-      const nextPaid = paidAmount + event.amountCents;
+      const nextPaid = paidAmount + receivedAmount;
       const status = nextPaid === amount ? 'paid' : 'partial';
       const { rows: updated } = await client.query<Row>(
         `update financial_entries
             set paid_amount_cents = $2, status = $3,
-                paid_at = case when $3 = 'paid' then now() else paid_at end,
+                paid_at = case when $3 = 'paid'
+                               then coalesce($4::timestamptz, now())
+                               else paid_at end,
                 updated_at = now()
           where id = $1
           returning status, paid_amount_cents, paid_at`,
-        [entry.id, nextPaid, status],
+        [entry.id, nextPaid, status, event.paidAt ?? null],
       );
       await client.query(
         `update pix_charges
-            set status = 'paid', paid_at = now(),
+            set status = 'paid', paid_at = coalesce($2::timestamptz, now()),
                 webhook_mismatch_amount_cents = null, updated_at = now()
           where id = $1`,
-        [charge.id],
+        [charge.id, event.paidAt ?? null],
       );
       await audit({
         status: updated[0].status,
         paid_amount_cents: Number(updated[0].paid_amount_cents),
         paid_at: updated[0].paid_at,
-        pix: { txid: event.txid, result: 'paid', amount_cents: event.amountCents },
+        pix: {
+          txid: event.txid,
+          result: 'paid',
+          amount_cents: receivedAmount,
+          ...(event.provider ? { provider: event.provider } : {}),
+          ...(event.event ? { event: event.event } : {}),
+        },
       });
       return 'paid';
     });

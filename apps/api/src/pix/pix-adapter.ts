@@ -1,4 +1,7 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import {
+  ServiceUnavailableException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import QRCode from 'qrcode';
 
@@ -16,6 +19,10 @@ import QRCode from 'qrcode';
  *   trazer qr_code_base64, txid, provider_charge_id, expires_at. E a
  *   costura p/ um PSP/gateway proprio; mTLS/OAuth de PSP especifico fica
  *   atras desse servico, fora desta API.
+ * - PIX_PROVIDER=asaas (+ ASAAS_BASE_URL, ASAAS_API_KEY): AsaasPixAdapter
+ *   (cliente por CPF/CNPJ, cobranca PIX com externalReference = titulo,
+ *   txid = payment.id "pay_..."); confirmacao via POST /webhooks/pix com
+ *   header asaas-access-token == ASAAS_WEBHOOK_TOKEN.
  * - Sem PIX_PROVIDER (ou config incompleta): 503 pix_not_configured.
  *   Nunca geramos cobranca "de mentira" nem marcamos nada como pago.
  *
@@ -27,6 +34,15 @@ export interface PixChargeRequest {
   amountCents: number;
   description: string;
   customerName: string;
+  /** Titulo (financial_entries.id); externalReference no Asaas. */
+  financialEntryId?: string;
+  customerId?: string;
+  /** CPF/CNPJ do cliente (customers.document, so digitos). */
+  customerDocument?: string | null;
+  customerEmail?: string | null;
+  customerPhone?: string | null;
+  /** Vencimento do titulo (financial_entries.due_date). */
+  dueDate?: string | Date | null;
 }
 
 export interface PixChargeResult {
@@ -231,6 +247,199 @@ class HttpPixAdapter implements PixGatewayAdapter {
   }
 }
 
+
+// ---- Asaas (PIX_PROVIDER=asaas) ----------------------------------------
+
+type JsonRow = Record<string, unknown>;
+
+function asaasUnavailable(detail: string): ServiceUnavailableException {
+  // Nunca vaza corpo da resposta nem a API key: so o status/origem.
+  return new ServiceUnavailableException({
+    message: `gateway Pix (Asaas) indisponivel: ${detail}`,
+    code: 'pix_gateway_unavailable',
+  });
+}
+
+/** Hoje (YYYY-MM-DD) em America/Sao_Paulo, fuso do vencimento Asaas. */
+function todaySaoPaulo(now: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
+function toDateOnly(value: string | Date | null | undefined): string | null {
+  if (!value) return null;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+  }
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(value.trim());
+  return match ? match[1] : null;
+}
+
+/** dueDate Asaas: vencimento do titulo; vencido/ausente = amanha. */
+export function asaasDueDate(
+  dueDate: string | Date | null | undefined,
+  now: Date = new Date(),
+): string {
+  const today = todaySaoPaulo(now);
+  const wanted = toDateOnly(dueDate);
+  if (wanted && wanted >= today) return wanted;
+  const tomorrow = new Date(`${today}T12:00:00Z`);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  return tomorrow.toISOString().slice(0, 10);
+}
+
+/**
+ * Cobranca Pix no Asaas v3: reaproveita/cria o cliente por CPF/CNPJ,
+ * reaproveita pagamento PENDING do mesmo titulo/valor (externalReference)
+ * ou cria billingType=PIX, e busca o QR (encodedImage/payload).
+ * txid devolvido = payment.id (ex.: pay_123...), gravado em pix_charges.
+ */
+export class AsaasPixAdapter implements PixGatewayAdapter {
+  readonly name = 'asaas';
+
+  constructor(
+    private readonly baseUrl: string,
+    private readonly apiKey: string,
+    private readonly fetchFn: typeof fetch = fetch,
+  ) {}
+
+  private async request(path: string, init?: RequestInit): Promise<JsonRow> {
+    let response: Response;
+    try {
+      response = await this.fetchFn(`${this.baseUrl}${path}`, {
+        ...init,
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'user-agent': 'ERP/1.0',
+          access_token: this.apiKey,
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw asaasUnavailable('sem resposta (rede/timeout)');
+    }
+    if (!response.ok) {
+      throw asaasUnavailable(`respondeu ${response.status}`);
+    }
+    const data = (await response.json().catch(() => null)) as JsonRow | null;
+    if (!data || typeof data !== 'object') {
+      throw asaasUnavailable('resposta invalida');
+    }
+    return data;
+  }
+
+  private async customerId(request: PixChargeRequest): Promise<string> {
+    const document = (request.customerDocument ?? '').replace(/\D/g, '');
+    if (document.length !== 11 && document.length !== 14) {
+      throw new UnprocessableEntityException({
+        message: 'cliente sem CPF/CNPJ valido para gerar cobranca Pix',
+        code: 'customer_document_required',
+      });
+    }
+    const found = await this.request(
+      `/customers?cpfCnpj=${encodeURIComponent(document)}&limit=1`,
+    );
+    const existing = Array.isArray(found.data) ? (found.data[0] as JsonRow) : null;
+    if (existing && typeof existing.id === 'string' && existing.id) {
+      return existing.id;
+    }
+    const phone = (request.customerPhone ?? '').replace(/\D/g, '');
+    const created = await this.request('/customers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: request.customerName,
+        cpfCnpj: document,
+        ...(request.customerEmail ? { email: request.customerEmail } : {}),
+        ...(phone.length >= 10 ? { mobilePhone: phone } : {}),
+        ...(request.customerId ? { externalReference: request.customerId } : {}),
+      }),
+    });
+    if (typeof created.id !== 'string' || !created.id) {
+      throw asaasUnavailable('nao retornou o cliente criado');
+    }
+    return created.id;
+  }
+
+  /** Pagamento PENDING ja aberto p/ o titulo/valor (retry sem duplicar). */
+  private async pendingPaymentId(
+    request: PixChargeRequest,
+  ): Promise<string | null> {
+    if (!request.financialEntryId) return null;
+    const query = new URLSearchParams({
+      externalReference: request.financialEntryId,
+      billingType: 'PIX',
+      status: 'PENDING',
+      limit: '10',
+    });
+    const listed = await this.request(`/payments?${query.toString()}`);
+    const items = Array.isArray(listed.data) ? (listed.data as JsonRow[]) : [];
+    const match = items.find(
+      (item) =>
+        typeof item.id === 'string' &&
+        typeof item.value === 'number' &&
+        Math.round(item.value * 100) === request.amountCents,
+    );
+    return match ? (match.id as string) : null;
+  }
+
+  async createCharge(request: PixChargeRequest): Promise<PixChargeResult> {
+    const customer = await this.customerId(request);
+    let paymentId = await this.pendingPaymentId(request);
+    if (!paymentId) {
+      const payment = await this.request('/payments', {
+        method: 'POST',
+        body: JSON.stringify({
+          customer,
+          billingType: 'PIX',
+          value: request.amountCents / 100,
+          dueDate: asaasDueDate(request.dueDate),
+          ...(request.financialEntryId
+            ? { externalReference: request.financialEntryId }
+            : {}),
+          description: request.description.slice(0, 500),
+        }),
+      });
+      paymentId = typeof payment.id === 'string' ? payment.id : null;
+    }
+    if (!paymentId || !/^[A-Za-z0-9_-]{1,64}$/.test(paymentId)) {
+      throw asaasUnavailable('nao retornou payment.id valido');
+    }
+    const qr = await this.request(
+      `/payments/${encodeURIComponent(paymentId)}/pixQrCode`,
+    );
+    const copyPaste = typeof qr.payload === 'string' ? qr.payload : '';
+    if (!copyPaste) {
+      throw asaasUnavailable('nao retornou o payload do QR Pix');
+    }
+    const encodedImage =
+      typeof qr.encodedImage === 'string' && qr.encodedImage
+        ? qr.encodedImage.replace(/^data:image\/png;base64,/, '')
+        : null;
+    const expiration =
+      typeof qr.expirationDate === 'string'
+        ? new Date(qr.expirationDate)
+        : null;
+    return {
+      provider: this.name,
+      txid: paymentId,
+      copyPaste,
+      qrCodeBase64: encodedImage ?? (await qrPngBase64(copyPaste)),
+      providerChargeId: paymentId,
+      expiresAt:
+        expiration && expiration.getTime() > Date.now()
+          ? expiration
+          : new Date(Date.now() + pixExpiresMinutes() * 60_000),
+    };
+  }
+}
+
 /** Adapter configurado por env, ou 503 claro (nunca cobranca fingida). */
 export function pixAdapterFromEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -255,5 +464,15 @@ export function pixAdapterFromEnv(
     }
     return new HttpPixAdapter(url, apiKey);
   }
-  throw notConfigured('defina PIX_PROVIDER=static ou PIX_PROVIDER=http');
+  if (provider === 'asaas') {
+    const baseUrl = env.ASAAS_BASE_URL?.trim().replace(/\/+$/, '');
+    const apiKey = env.ASAAS_API_KEY?.trim();
+    if (!baseUrl || !apiKey || !/^https?:\/\//.test(baseUrl)) {
+      throw notConfigured(
+        'PIX_PROVIDER=asaas exige ASAAS_BASE_URL (sandbox/prod) e ASAAS_API_KEY',
+      );
+    }
+    return new AsaasPixAdapter(baseUrl, apiKey);
+  }
+  throw notConfigured('defina PIX_PROVIDER=static, PIX_PROVIDER=http ou PIX_PROVIDER=asaas');
 }
